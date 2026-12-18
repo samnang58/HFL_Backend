@@ -1,0 +1,84 @@
+[
+  {
+    "schemaVersion": 1,
+    "eventId": "986f7cd1-d093-482a-9c6f-b038b23ac814",
+    "eventType": "PackageMeasured",
+    "occurredAt": "2026-12-05T06:30:00Z",
+    "payload": {
+      "expressId": "123456",
+      "marks": "HFL-A001",
+      "goodsType": "普货",
+      "goodsName": "棉质T恤",
+      "lengthCm": 60,
+      "widthCm": 40,
+      "heightCm": 35,
+      "weightKg": 18.5,
+      "volumeM3": 0.084
+    }
+  },
+  {
+    "schemaVersion": 1,
+    "eventId": "6f53b147-b1ec-4f9d-965f-f85d1143208e",
+    "eventType": "WarehouseReceived",
+    "occurredAt": "2026-12-05T06:00:00Z",
+    "payload": {
+      "expressId": "123456",
+      "expressNo": "001234567890",
+      "statusCode": "WAREHOUSE_RECEIVED",
+      "receivedAt": "2026-12-05T06:00:00Z"
+    }
+  },
+  {
+    "schemaVersion": 1,
+    "eventId": "1caf15e7-1c01-4321-b834-245bb0207a49",
+    "eventType": "WaybillParcelsLinked",
+    "occurredAt": "2026-12-05T06:20:00Z",
+    "waybillNumber": "YC-DEMO-0001",
+    "payload": {
+      "parcels": [
+        {
+          "expressId": "123456",
+          "expressNo": "001234567890"
+        },
+        {
+          "expressId": "123457",
+          "expressNo": "001234567891"
+        }
+      ]
+    }
+  },
+  {
+    "schemaVersion": 1,
+    "eventId": "399f5e34-767b-4d23-a81f-b536286cf114",
+    "eventType": "PackagePhotoChanged",
+    "occurredAt": "2026-12-05T06:35:00Z",
+    "payload": {
+      "expressId": "123456"
+    }
+  },
+  {
+    "schemaVersion": 1,
+    "eventId": "803e8ff7-fcc6-4e5a-a04a-3e239b844ebc",
+    "eventType": "WaybillContainerLinked",
+    "occurredAt": "2026-12-05T08:00:00Z",
+    "waybillNumber": "YC-DEMO-0001",
+    "payload": {
+      "containerId": "30168",
+      "insideNo": "YC-CN-003柜"
+    }
+  },
+  {
+    "schemaVersion": 1,
+    "eventId": "d0e7a56b-8cfe-4b74-a2d9-78f9f3b877a1",
+    "eventType": "LogisticsStatusChanged",
+    "occurredAt": "2026-12-05T14:30:00.123456+08:00",
+    "waybillNumber": "YC-DEMO-0001",
+    "payload": {
+      "trackingEventId": "W-10001",
+      "statusCode": "YDRK",
+      "statusName": "Waybill has been processed",
+      "location": "Fixture",
+      "remarks": null
+    }
+  }
+]

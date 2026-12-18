@@ -1,0 +1,79 @@
+.env
+.env.*
+!.env.example
+
+.git
+.gitignore
+.github
+
+vendor
+node_modules
+.phpunit.cache
+phpunit.xml
+tests
+
+storage/logs/*
+storage/framework/cache/*
+storage/framework/sessions/*
+storage/framework/views/*
+
+.DS_Store
+*.log
+
+# HFL production build context protection
+
+# Environment secrets
+**/.env
+**/.env.*
+
+# Database backups and dumps
+backups/
+**/backups/**
+dumps/
+**/dumps/**
+
+# Runtime customer files
+storage/app/private/**
+storage/app/public/**
+public/uploads/**
+storage/logs/**
+
+# Obsolete source backups
+**/*.bak
+**/*.bak-*
+**/*.bak.*
+**/*.backup
+**/*.backup-*
+**/*.backup.*
+**/*.avatar-backup
+**/*.before-*
+**/*.before.*
+**/*.old
+**/*.old-*
+**/*.old.*
+**/*.orig
+**/*.save
+
+# Git repository metadata
+.git
+**/.git
+
+# HFL-11: database certificate and key protection
+*.[pP][eE][mM]
+**/*.[pP][eE][mM]
+*.[cC][rR][tT]
+**/*.[cC][rR][tT]
+*.[cC][eE][rR]
+**/*.[cC][eE][rR]
+*.[kK][eE][yY]
+**/*.[kK][eE][yY]
+*.[pP]12
+**/*.[pP]12
+*.[pP][fF][xX]
+**/*.[pP][fF][xX]
+*.[dD][eE][rR]
+**/*.[dD][eE][rR]
+*.[jJ][kK][sS]
+**/*.[jJ][kK][sS]
+certificates/
+**/certificates/**

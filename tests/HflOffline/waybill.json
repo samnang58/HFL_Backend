@@ -1,0 +1,13 @@
+{
+  "event_id":"15c856cf-4202-4168-8436-b32b34289ab8",
+  "customer_id":"KH0007",
+  "shipping_mark":"KH0007",
+  "tracking_number":"CN-DEMO-001",
+  "container_number":"DEMO000001",
+  "status":"in_transit",
+  "occurred_at":"2026-12-16T03:00:00Z",
+  "eta_kh":"2026-12-24",
+  "weight_kg":12.5,
+  "dimensions_cm":{"length":50,"width":40,"height":30},
+  "image_urls":["https://images.example.invalid/small.jpg","https://images.example.invalid/large.jpg"]
+}
