@@ -279,7 +279,16 @@ class StaffPermissionTest extends TestCase
             } else {
                 $otherRoutes[] = $key;
 
-                if (str_starts_with($uri, 'api/partner/')) {
+                // These two receivers use dedicated controller-level credentials,
+                // not staff/customer Sanctum accounts. No other partner exception is allowed.
+                $signedReceivers = [
+                    'POST api/partner/china/waybills' => \App\Http\Controllers\Api\HflChinaInbox::class,
+                    'POST api/v1/yangcheng/events' => \App\Http\Controllers\Api\YangChengInbox::class,
+                ];
+                if (isset($signedReceivers[$key])) {
+                    $this->assertSame($signedReceivers[$key].'@__invoke', $route->getActionName());
+                    $this->assertStringContainsString('ThrottleRequests:30,1', $stack, $key);
+                } elseif (str_starts_with($uri, 'api/partner/')) {
                     $this->assertStringContainsString(
                         'Authenticate:sanctum',
                         $stack
@@ -302,6 +311,8 @@ class StaffPermissionTest extends TestCase
         $expectedOtherRoutes = [
             'GET api/partner/china/customer-codes',
             'POST api/partner/china/customers/validate',
+            'POST api/partner/china/waybills',
+            'POST api/v1/yangcheng/events',
             'POST api/v1/auth/login',
             'POST api/v1/customer/login',
             'POST api/v1/mock-china/WayBill/QueryWayBillSpeed',
@@ -323,6 +334,24 @@ class StaffPermissionTest extends TestCase
             $otherRoutes,
             'Review any new API route outside staff/customer guards.'
         );
+    }
+
+    public function test_dedicated_inbound_receivers_reject_missing_credentials(): void
+    {
+        config(['hfl_exchange.receive' => false, 'hfl_yangcheng.receive' => false]);
+        $this->postJson('/api/partner/china/waybills', [])->assertNotFound();
+        $this->postJson('/api/v1/yangcheng/events', [])->assertNotFound();
+
+        config([
+            'hfl_exchange.receive' => true,
+            'hfl_exchange.secret' => str_repeat('a', 64),
+            'hfl_yangcheng.receive' => true,
+            'hfl_yangcheng.inbound_token' => str_repeat('b', 64),
+        ]);
+        $this->postJson('/api/partner/china/waybills', [])->assertUnauthorized();
+        $this->postJson('/api/v1/yangcheng/events', [])->assertUnauthorized();
+        $this->assertDatabaseCount('hfl_china_inbox', 0);
+        $this->assertDatabaseCount('hfl_yangcheng_inbox', 0);
     }
 
     public static function staffDirectoryEndpoints(): array

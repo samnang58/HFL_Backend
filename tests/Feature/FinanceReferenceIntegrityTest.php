@@ -10,10 +10,15 @@ use Tests\TestCase;
 
 final class FinanceReferenceIntegrityTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase, LegacyFixture;
 
     public function test_invoice_references_match_exactly(): void
     {
+        foreach ([1234, 1235] as $invoiceId) {
+            DB::table('invoices')->insert(['id' => $invoiceId, 'invoice_no' => 'REFERENCE-'.$invoiceId]);
+        }
+        // Deliberately model legacy invalid rows only inside this rolled-back test.
+        $this->deferForeignKeysForLegacyFixture();
         foreach (['1234','0001234','1234x','1234 ','1235',null] as $id) {
             DB::table('payments')->insert([
                 'invoice_id' => $id,

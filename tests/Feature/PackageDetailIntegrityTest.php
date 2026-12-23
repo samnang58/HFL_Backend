@@ -34,6 +34,7 @@ final class PackageDetailIntegrityTest extends TestCase
 
     public function test_package_detail_isolates_financial_records(): void
     {
+        DB::table('customers')->insert([['customer_id' => 'PROBE-A'], ['customer_id' => 'PROBE-B']]);
         $package = DB::table('packages')->insertGetId([
             'package_id' => 'PACKAGE-DETAIL-PROBE',
             'customer_id' => 'PROBE-A',

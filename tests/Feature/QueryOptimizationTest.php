@@ -18,6 +18,7 @@ final class QueryOptimizationTest extends TestCase
 
     public function test_dashboard_aggregation_matches_original_queries(): void
     {
+        DB::table('customers')->insert([['customer_id' => 'QUERY-PROBE']]);
         foreach ([
             'IN_TRANSIT','ARRIVED_CAMBODIA','RECEIVED_CAMBODIA',
             'Ready for Billing','Ready for Delivery','Delivered',

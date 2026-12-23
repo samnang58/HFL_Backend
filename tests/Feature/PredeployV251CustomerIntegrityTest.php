@@ -8,7 +8,7 @@ use Tests\TestCase;
 
 final class PredeployV251CustomerIntegrityTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase, LegacyFixture;
 
     public function test_explicit_isolated_copy_confirmation_is_required(): void
     {
@@ -35,6 +35,8 @@ final class PredeployV251CustomerIntegrityTest extends TestCase
 
     public function test_orphan_reference_blocks_preflight_without_repair(): void
     {
+        // Deliberately model legacy invalid rows only inside this rolled-back test.
+        $this->deferForeignKeysForLegacyFixture();
         DB::table('invoices')->insert(['invoice_no' => 'PROBE-INV', 'customer_id' => 'MISSING-ID']);
         $before = DB::table('invoices')->get()->toJson();
 
@@ -48,6 +50,8 @@ final class PredeployV251CustomerIntegrityTest extends TestCase
 
     public function test_case_alias_is_not_a_valid_reference(): void
     {
+        // Deliberately model legacy invalid rows only inside this rolled-back test.
+        $this->deferForeignKeysForLegacyFixture();
         DB::table('customers')->insert(['customer_id' => 'PROBE-A']);
         DB::table('packages')->insert(['package_id' => 'PROBE-CASE', 'customer_id' => 'probe-a']);
 

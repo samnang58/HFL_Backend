@@ -36,6 +36,7 @@ final class ReportOptimizationTest extends TestCase
 
     public function test_finance_report_preserves_totals_and_isolates_invoices(): void
     {
+        DB::table('customers')->insert([['customer_id' => 'REPORT-A'], ['customer_id' => 'REPORT-B']]);
         foreach ([1234=>'REPORT-A',1235=>'REPORT-B'] as $id=>$customer) {
             DB::table('invoices')->insert([
                 'id'=>$id,
