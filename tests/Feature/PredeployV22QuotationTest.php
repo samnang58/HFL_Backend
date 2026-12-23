@@ -11,7 +11,7 @@ use Tests\TestCase;
 
 final class PredeployV22QuotationTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase, LegacyFixture;
 
     protected function setUp(): void
     {
@@ -91,6 +91,8 @@ final class PredeployV22QuotationTest extends TestCase
 
     public function test_invalid_customer_does_not_change_quotation(): void
     {
+        // Deliberately model legacy invalid rows only inside this rolled-back test.
+        $this->deferForeignKeysForLegacyFixture();
         $id = $this->quotation('Draft', 'V22-MISSING');
         $this->postJson('/api/v1/quotations/'.$id.'/accept')->assertUnprocessable();
         $this->assertDatabaseHas('quotations', ['id' => $id, 'status' => 'Draft']);

@@ -14,7 +14,7 @@ use Tests\TestCase;
 
 final class ReportOptimizationTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase, LegacyFixture;
 
     public function test_report_limit_rejects_instead_of_truncating(): void
     {
@@ -36,6 +36,7 @@ final class ReportOptimizationTest extends TestCase
 
     public function test_finance_report_preserves_totals_and_isolates_invoices(): void
     {
+        DB::table('customers')->insert([['customer_id' => 'REPORT-A'], ['customer_id' => 'REPORT-B']]);
         foreach ([1234=>'REPORT-A',1235=>'REPORT-B'] as $id=>$customer) {
             DB::table('invoices')->insert([
                 'id'=>$id,
@@ -49,8 +50,9 @@ final class ReportOptimizationTest extends TestCase
             ]);
         }
 
+        $this->deferForeignKeysForLegacyFixture();
         foreach (['1234','0001234','1235'] as $i=>$reference) {
-            DB::table('payments')->insert([
+            $payment = [
                 'payment_no'=>'REPORT-PAY-'.$i,
                 'receipt_no'=>'REPORT-RCP-'.$i,
                 'invoice_id'=>$reference,
@@ -58,7 +60,12 @@ final class ReportOptimizationTest extends TestCase
                 'amount'=>10,
                 'status'=>'Confirmed',
                 'is_test'=>false,
-            ]);
+            ];
+            if ($reference === '0001234') {
+                $this->insertLegacyPayment($payment);
+            } else {
+                DB::table('payments')->insert($payment);
+            }
         }
 
         $controller=app(ReportController::class);

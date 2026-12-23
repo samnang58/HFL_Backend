@@ -236,6 +236,12 @@ class TelegramSecurityTest extends TestCase
     {
         $admin = $this->makeAdmin();
 
+        Customer::create([
+            'customer_id' => 'TEST-CUSTOMER',
+            'full_name' => 'Synthetic Customer',
+            'status' => 'Active',
+        ]);
+
         Package::create([
             'package_id' => 'PKG-ADMIN-TEST',
             'tracking_number' => 'TRACK-ADMIN-TEST',

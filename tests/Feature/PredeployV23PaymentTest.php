@@ -15,6 +15,7 @@ final class PredeployV23PaymentTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        DB::table('customers')->insert([['customer_id' => 'V23-CUSTOMER'], ['customer_id' => 'OTHER-CUSTOMER']]);
         Sanctum::actingAs(User::create([
             'name' => 'Synthetic V23 Staff',
             'email' => 'v23-regression@example.invalid',

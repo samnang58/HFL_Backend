@@ -16,6 +16,7 @@ final class PredeployV21RegressionTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        DB::table('customers')->insert([['customer_id' => 'PROBE-A'], ['customer_id' => 'PROBE-B']]);
         Sanctum::actingAs(User::create([
             'name' => 'Synthetic V21 Staff',
             'email' => 'v21-regression@example.invalid',

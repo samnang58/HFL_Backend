@@ -19,6 +19,7 @@ final class PredeployV212BPaymentPrecisionTest extends TestCase
             'name' => 'Synthetic precision staff', 'email' => 'precision@example.invalid',
             'password' => bcrypt('synthetic-only'), 'role' => 'Super Admin', 'is_active' => true,
         ]));
+        DB::table('customers')->insert([['customer_id' => 'V212B-CUSTOMER']]);
         $package = DB::table('packages')->insertGetId([
             'package_id' => 'V212B-PKG', 'tracking_number' => 'V212B-TRACK',
             'customer_id' => 'V212B-CUSTOMER', 'status' => 'Invoiced',

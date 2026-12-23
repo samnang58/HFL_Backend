@@ -15,6 +15,7 @@ final class PredeployV24InvoiceTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        DB::table('customers')->insert([['customer_id' => 'PROBE-A'], ['customer_id' => 'PROBE-B']]);
         Sanctum::actingAs(User::create([
             'name' => 'Synthetic V24 Staff',
             'email' => 'v24-regression@example.invalid',
