@@ -1,0 +1,42 @@
+name: Backend CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build backend image
+        run: docker build --tag hfl-backend:ci .
+      - name: Check image runtime
+        run: |
+          docker run --rm --network none --entrypoint sh hfl-backend:ci -ec 'composer check-platform-reqs --no-dev; php artisan --version'
+      - name: Run PHPUnit with an isolated SQLite database
+        run: |
+          docker run --rm \
+            --mount "type=bind,source=$PWD,target=/source,readonly" \
+            --entrypoint sh hfl-backend:ci -ec '
+              mkdir -p /tmp/hfl-ci
+              cp -a /source/. /tmp/hfl-ci/
+              cd /tmp/hfl-ci
+              mkdir -p bootstrap/cache storage/framework/cache storage/framework/sessions storage/framework/views storage/logs
+              export APP_ENV=testing
+              export APP_KEY="base64:$(php -r "echo base64_encode(random_bytes(32));")"
+              export DB_CONNECTION=sqlite DB_DATABASE=:memory: CACHE_STORE=array SESSION_DRIVER=array QUEUE_CONNECTION=sync
+              export COMPOSER_ALLOW_SUPERUSER=1
+              composer install --prefer-dist --no-interaction --no-progress
+              vendor/bin/phpunit
+            '
