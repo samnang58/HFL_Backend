@@ -286,7 +286,7 @@ class StaffPermissionTest extends TestCase
                     'POST api/v1/yangcheng/events' => \App\Http\Controllers\Api\YangChengInbox::class,
                 ];
                 if (isset($signedReceivers[$key])) {
-                    $this->assertSame($signedReceivers[$key].'@__invoke', $route->getActionName());
+                    $this->assertSame($signedReceivers[$key], $route->getActionName());
                     $this->assertStringContainsString('ThrottleRequests:30,1', $stack, $key);
                 } elseif (str_starts_with($uri, 'api/partner/')) {
                     $this->assertStringContainsString(

@@ -20,10 +20,12 @@ final class FinanceReferenceIntegrityTest extends TestCase
         // Deliberately model legacy invalid rows only inside this rolled-back test.
         $this->deferForeignKeysForLegacyFixture();
         foreach (['1234','0001234','1234x','1234 ','1235',null] as $id) {
-            DB::table('payments')->insert([
-                'invoice_id' => $id,
-                'amount' => 10,
-            ]);
+            $payment = ['invoice_id' => $id, 'amount' => 10];
+            if (in_array($id, ['0001234', '1234x', '1234 '], true)) {
+                $this->insertLegacyPayment($payment);
+            } else {
+                DB::table('payments')->insert($payment);
+            }
         }
 
         $q = Payment::forInvoiceIds([1234]);
