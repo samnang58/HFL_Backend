@@ -9,11 +9,11 @@ permissions:
   contents: read
 concurrency:
   group: backend-ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - name: Check out code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -40,3 +40,28 @@ jobs:
               composer install --prefer-dist --no-interaction --no-progress
               vendor/bin/phpunit
             '
+      - name: Tag tested release image
+        run: docker tag hfl-backend:ci "hfl-backend:$GITHUB_SHA"
+      - name: Deploy tested image to staging (opt-in)
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.HFL_CD_ENABLED == 'true' }}
+        timeout-minutes: 15
+        env:
+          HFL_DEPLOY_TARGET: ${{ vars.HFL_DEPLOY_TARGET }}
+          HFL_DEPLOY_SSH_KEY: ${{ secrets.HFL_DEPLOY_SSH_KEY }}
+          HFL_DEPLOY_KNOWN_HOSTS: ${{ secrets.HFL_DEPLOY_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$HFL_DEPLOY_TARGET" =~ ^[a-z_][a-z0-9_-]*@[a-zA-Z0-9.-]+$ ]]
+          test -n "$HFL_DEPLOY_SSH_KEY" && test -n "$HFL_DEPLOY_KNOWN_HOSTS"
+          umask 077
+          sshdir=$(mktemp -d)
+          trap 'rm -rf -- "$sshdir"' EXIT
+          printf '%s\n' "$HFL_DEPLOY_SSH_KEY" > "$sshdir/key"
+          printf '%s\n' "$HFL_DEPLOY_KNOWN_HOSTS" > "$sshdir/known_hosts"
+          unset HFL_DEPLOY_SSH_KEY HFL_DEPLOY_KNOWN_HOSTS
+          docker image save "hfl-backend:$GITHUB_SHA" | gzip -1 |
+            ssh -T -i "$sshdir/key" -o BatchMode=yes -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$sshdir/known_hosts" \
+              -o ClearAllForwardings=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 \
+              -o ServerAliveCountMax=4 -- "$HFL_DEPLOY_TARGET" "deploy backend $GITHUB_SHA"
