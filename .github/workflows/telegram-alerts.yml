@@ -1,0 +1,70 @@
+name: HFL Telegram Alerts
+on:
+  push:
+    branches: [main]
+  workflow_run:
+    workflows: ["Backend CI"]
+    types: [completed]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  notify:
+    if: ${{ vars.HFL_DEV_TELEGRAM_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Send developer notification
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.HFL_DEV_TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.HFL_DEV_TELEGRAM_CHAT_ID }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request, urllib.error
+          token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+          chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
+          if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token) or not re.fullmatch(r"-?[0-9]+", chat_id):
+              raise SystemExit("Missing or invalid HFL Developer Telegram secrets")
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+              payload = json.load(f)
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base = f'{os.environ["GITHUB_SERVER_URL"]}/{repo}'
+          event = os.environ["GITHUB_EVENT_NAME"]
+          if event == "workflow_run":
+              run = payload["workflow_run"]
+              status = run.get("conclusion") or "unknown"
+              icon = "✅" if status == "success" else "❌" if status == "failure" else "⚠️"
+              branch = run.get("head_branch") or "unknown"
+              sha = run.get("head_sha", "")
+              url = f'{base}/actions/runs/{int(run["id"])}'
+              title = f'{icon} CI/CD: {status.upper()}'
+          elif event == "push":
+              if payload.get("deleted"):
+                  raise SystemExit(0)
+              branch = os.environ["GITHUB_REF_NAME"]
+              sha = os.environ["GITHUB_SHA"]
+              url = f"{base}/commit/{sha}"
+              title = "🔔 Code pushed"
+          else:
+              branch = os.environ["GITHUB_REF_NAME"]
+              sha = os.environ["GITHUB_SHA"]
+              url = f'{base}/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
+              title = "🧪 HFL Developer Alert test"
+          message = f"{title}\nRepository: {repo}\nBranch: {branch}\nCommit: {sha[:12]}\n{url}"
+          request = urllib.request.Request(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              data=json.dumps({"chat_id": chat_id, "text": message, "link_preview_options": {"is_disabled": True}}).encode(),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=20) as resp:
+                  result = json.load(resp)
+              if not result.get("ok"):
+                  raise SystemExit("Telegram rejected notification")
+          except urllib.error.HTTPError as exc:
+              raise SystemExit(f"Telegram HTTP error: {exc.code}") from None
+          except (urllib.error.URLError, TimeoutError, ValueError):
+              raise SystemExit("Telegram request failed") from None
+          print("Telegram notification sent")
+          PY
