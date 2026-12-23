@@ -6,6 +6,14 @@ on:
     workflows: ["Backend CI"]
     types: [completed]
   workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "Telegram notification test (does not fail CI)"
+        type: choice
+        default: "normal"
+        options:
+          - normal
+          - failure
 permissions: {}
 jobs:
   notify:
@@ -32,21 +40,32 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           base = f'{os.environ["GITHUB_SERVER_URL"]}/{repo}'
           event = os.environ["GITHUB_EVENT_NAME"]
+
+          def ci_status(status):
+              if status == "success":
+                  return "✅ CI SUCCESS — ជោគជ័យ", "មើលលទ្ធផល CI"
+              if status == "failure":
+                  return "❌ CI FAILED — មានបញ្ហា", "មើល Error នៅ GitHub"
+              return f"⚠️ CI {status.upper()}", "មើលលទ្ធផល CI"
+
+          def commit_subject(commit):
+              raw = str((commit or {}).get("message") or "").strip()
+              subject = raw.splitlines()[0].strip() if raw else "Not available"
+              return subject[:180] + ("…" if len(subject) > 180 else "")
+
+          actor = (payload.get("sender") or {}).get("login") or os.environ.get("GITHUB_ACTOR", "unknown")
+          subject = "Not available"
+          actor_label = "Developer"
           if event == "workflow_run":
               run = payload["workflow_run"]
               status = run.get("conclusion") or "unknown"
               branch = run.get("head_branch") or "unknown"
               sha = run.get("head_sha", "")
               url = f'{base}/actions/runs/{int(run["id"])}'
-              if status == "success":
-                  title = "✅ CI SUCCESS — ជោគជ័យ"
-                  button = "មើលលទ្ធផល CI"
-              elif status == "failure":
-                  title = "❌ CI FAILED — មានបញ្ហា"
-                  button = "មើល Error នៅ GitHub"
-              else:
-                  title = f"⚠️ CI {status.upper()}"
-                  button = "មើលលទ្ធផល CI"
+              title, button = ci_status(status)
+              actor = (run.get("actor") or {}).get("login") or actor
+              subject = commit_subject(run.get("head_commit"))
+              actor_label = "CI by"
           elif event == "push":
               if payload.get("deleted"):
                   raise SystemExit(0)
@@ -55,19 +74,29 @@ jobs:
               url = f"{base}/commit/{sha}"
               title = "🔔 CODE PUSHED — កូដថ្មី"
               button = "មើលការកែប្រែកូដ"
+              subject = commit_subject(payload.get("head_commit"))
+              actor_label = "Pushed by"
           else:
               branch = os.environ["GITHUB_REF_NAME"]
               sha = os.environ["GITHUB_SHA"]
               url = f'{base}/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
-              title = "🧪 ALERT TEST — សារតេស្ត"
+              actor_label = "Test by"
               button = "មើលការតេស្ត"
+              if (payload.get("inputs") or {}).get("test_mode") == "failure":
+                  title = "🧪 TEST ONLY — " + ci_status("failure")[0]
+                  subject = "Simulated CI failure (no actual CI error)"
+              else:
+                  title = "🧪 ALERT TEST — សារតេស្ត"
+                  subject = "Manual notification test"
           component = repo.rsplit("/", 1)[-1].removeprefix("HFL_")
           local_time = datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
           message = (
               f"<b>HFL Logistics • {escape(component)}</b>\n"
               f"<b>{escape(title)}</b>\n\n"
+              f"👤 {actor_label}: <code>{escape(actor)}</code>\n"
               f"🌿 Branch: <code>{escape(branch)}</code>\n"
               f"🔖 Commit: <code>{escape(sha[:12])}</code>\n"
+              f"📝 Update: {escape(subject)}\n"
               f"🕒 {local_time} (ICT)"
           )
           request = urllib.request.Request(
