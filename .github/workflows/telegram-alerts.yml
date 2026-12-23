@@ -21,6 +21,8 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, re, urllib.request, urllib.error
+          from html import escape
+          from datetime import datetime, timedelta, timezone
           token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
           chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
           if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token) or not re.fullmatch(r"-?[0-9]+", chat_id):
@@ -33,27 +35,50 @@ jobs:
           if event == "workflow_run":
               run = payload["workflow_run"]
               status = run.get("conclusion") or "unknown"
-              icon = "✅" if status == "success" else "❌" if status == "failure" else "⚠️"
               branch = run.get("head_branch") or "unknown"
               sha = run.get("head_sha", "")
               url = f'{base}/actions/runs/{int(run["id"])}'
-              title = f'{icon} CI/CD: {status.upper()}'
+              if status == "success":
+                  title = "✅ CI SUCCESS — ជោគជ័យ"
+                  button = "មើលលទ្ធផល CI"
+              elif status == "failure":
+                  title = "❌ CI FAILED — មានបញ្ហា"
+                  button = "មើល Error នៅ GitHub"
+              else:
+                  title = f"⚠️ CI {status.upper()}"
+                  button = "មើលលទ្ធផល CI"
           elif event == "push":
               if payload.get("deleted"):
                   raise SystemExit(0)
               branch = os.environ["GITHUB_REF_NAME"]
               sha = os.environ["GITHUB_SHA"]
               url = f"{base}/commit/{sha}"
-              title = "🔔 Code pushed"
+              title = "🔔 CODE PUSHED — កូដថ្មី"
+              button = "មើលការកែប្រែកូដ"
           else:
               branch = os.environ["GITHUB_REF_NAME"]
               sha = os.environ["GITHUB_SHA"]
               url = f'{base}/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
-              title = "🧪 HFL Developer Alert test"
-          message = f"{title}\nRepository: {repo}\nBranch: {branch}\nCommit: {sha[:12]}\n{url}"
+              title = "🧪 ALERT TEST — សារតេស្ត"
+              button = "មើលការតេស្ត"
+          component = repo.rsplit("/", 1)[-1].removeprefix("HFL_")
+          local_time = datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
+          message = (
+              f"<b>HFL Logistics • {escape(component)}</b>\n"
+              f"<b>{escape(title)}</b>\n\n"
+              f"🌿 Branch: <code>{escape(branch)}</code>\n"
+              f"🔖 Commit: <code>{escape(sha[:12])}</code>\n"
+              f"🕒 {local_time} (ICT)"
+          )
           request = urllib.request.Request(
               f"https://api.telegram.org/bot{token}/sendMessage",
-              data=json.dumps({"chat_id": chat_id, "text": message, "link_preview_options": {"is_disabled": True}}).encode(),
+              data=json.dumps({
+                  "chat_id": chat_id,
+                  "text": message,
+                  "parse_mode": "HTML",
+                  "link_preview_options": {"is_disabled": True},
+                  "reply_markup": {"inline_keyboard": [[{"text": button, "url": url}]]},
+              }).encode(),
               headers={"Content-Type": "application/json"},
               method="POST",
           )
