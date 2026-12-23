@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y \
     libfreetype6-dev libzip-dev libxml2-dev \
     && docker-php-ext-configure gd --with-freetype --with-jpeg \
     && docker-php-ext-install -j$(nproc) \
-       gd intl zip pdo_mysql bcmath \
+       gd intl zip pdo_mysql bcmath pcntl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer

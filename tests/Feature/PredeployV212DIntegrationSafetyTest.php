@@ -71,8 +71,8 @@ class PredeployV212DIntegrationSafetyTest extends TestCase
 
     private function linkedPackage(): Package
     {
-        Customer::create(['customer_id' => 'TEST-V212D', 'full_name' => 'Synthetic customer', 'status' => 'Active']);
-        TelegramCustomerLink::create(['customer_id' => 'TEST-V212D', 'chat_id' => '123', 'telegram_user_id' => '123', 'linked_at' => now()]);
+        $customer = Customer::create(['customer_id' => 'TEST-V212D', 'full_name' => 'Synthetic customer', 'status' => 'Active']);
+        TelegramCustomerLink::create(['verified_customer_id' => $customer->id, 'customer_id' => 'TEST-V212D', 'chat_id' => '123', 'telegram_user_id' => '123', 'linked_at' => now()]);
         return Package::create(['package_id' => 'PKG-V212D', 'tracking_number' => 'TRACK-V212D', 'customer_id' => 'TEST-V212D', 'status' => 'Pending']);
     }
 

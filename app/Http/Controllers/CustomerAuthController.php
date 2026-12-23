@@ -114,6 +114,12 @@ class CustomerAuthController extends ApiController
         ], 'Profile photo updated successfully');
     }
 
+    public function telegramLinkCode(Request $request, \App\Services\Telegram\TelegramAccountLinkService $links)
+    {
+        abort_unless($request->user() instanceof Customer, 403);
+        return $this->ok($links->issueCustomerCode($request->user()))->header('Cache-Control', 'no-store');
+    }
+
     public function logout(Request $request)
     {
         $request->user()?->currentAccessToken()?->delete();

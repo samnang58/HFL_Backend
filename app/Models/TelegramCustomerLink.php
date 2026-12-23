@@ -8,6 +8,7 @@ class TelegramCustomerLink extends Model
 {
     protected $fillable = [
         'customer_id',
+        'verified_customer_id',
         'chat_id',
         'telegram_user_id',
         'telegram_username',

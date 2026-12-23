@@ -75,7 +75,7 @@ class TelegramWebhookController extends Controller
             ? (string) $message['from']['username']
             : null;
 
-        if (!$telegramUserId) {
+        if (!$telegramUserId || (string) $chatId !== (string) $telegramUserId) {
             return response()->json(['ok' => true]);
         }
         $text = trim($message['text']);
@@ -86,7 +86,14 @@ class TelegramWebhookController extends Controller
         $customerLink = TelegramCustomerLink::query()
             ->where('chat_id', $chatId)
             ->where('telegram_user_id', $telegramUserId)
+            ->whereNotNull('verified_customer_id')
             ->first();
+
+        if ($customerLink && !Customer::whereKey($customerLink->verified_customer_id)
+            ->where('customer_id', $customerLink->customer_id)
+            ->whereRaw('LOWER(TRIM(status)) = ?', ['active'])->exists()) {
+            $customerLink = null;
+        }
 
         $adminLink = TelegramAdminLink::query()
             ->where('chat_id', $chatId)
@@ -241,14 +248,9 @@ class TelegramWebhookController extends Controller
                         $chatId,
                         "សូមស្វាគមន៍មកកាន់ HFL Logistics! 📦\n"
                         . "គឺជាប្រព័ន្ធ Telegram Bot ឆ្លាតវៃនៅកម្ពុជា 🤖\n\n"
-                        . "ដើម្បីភ្ជាប់គណនី សូមបញ្ចូល HFL Customer ID របស់អ្នក។\n"
-                        . "ឧទាហរណ៍៖ HFL9999\n\n"
-                        . "សូមប្រើតែ Customer ID របស់អ្នកផ្ទាល់។ សំណើនេះមានសុពលភាព ១០ នាទី។\n\n"
-                        . "Welcome to HFL Logistics! 📦\n"
-                        . "A smart Telegram Bot system in Cambodia 🤖\n\n"
-                        . "To link your account, please enter your HFL Customer ID.\n"
-                        . "Example: HFL9999\n\n"
-                        . "Please use only your own Customer ID. This request is valid for 10 minutes."
+                        . "ចូល Customer Portal ហើយបង្កើត Telegram Linking Code។\n"
+                        . "សូមបញ្ចូល Code នោះនៅទីនេះក្នុងរយៈពេល ៥ នាទី។\n\n"
+                        . "Sign in to Customer Portal, generate a Telegram Linking Code and send it here within 5 minutes."
                     );
                 }
             } elseif ($command === '/admin_link') {
@@ -437,7 +439,7 @@ class TelegramWebhookController extends Controller
                 if (!$customerLink) {
                     $telegram->sendMessage(
                         $chatId,
-                        "សូមវាយ /start ហើយភ្ជាប់ HFL Customer ID ជាមុនសិន។"
+                        "សូមវាយ /start ហើយភ្ជាប់គណនីដោយ Linking Code ពី Customer Portal។"
                     );
                     return response()->json(['ok' => true]);
                 }
@@ -470,7 +472,7 @@ class TelegramWebhookController extends Controller
                 if (!$customerLink) {
                     $telegram->sendMessage(
                         $chatId,
-                        "សូមវាយ /start ហើយភ្ជាប់ HFL Customer ID ជាមុនសិន។"
+                        "សូមវាយ /start ហើយភ្ជាប់គណនីដោយ Linking Code ពី Customer Portal។"
                     );
                     return response()->json(['ok' => true]);
                 }
@@ -550,7 +552,7 @@ class TelegramWebhookController extends Controller
                 } else {
                     $telegram->sendMessage(
                         $chatId,
-                        "សូមវាយ /start ហើយភ្ជាប់ HFL Customer ID ជាមុនសិន។"
+                        "សូមវាយ /start ហើយភ្ជាប់គណនីដោយ Linking Code ពី Customer Portal។"
                     );
                     return response()->json(['ok' => true]);
                 }

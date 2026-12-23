@@ -59,9 +59,10 @@ class TelegramPackageNotificationService
                 ->whereRaw('LOWER(status) = ?', ['active'])
                 ->first();
 
-            $link = TelegramCustomerLink::query()
+            $link = $customer ? TelegramCustomerLink::query()
                 ->where('customer_id', $package->customer_id)
-                ->first();
+                ->where('verified_customer_id', $customer->getKey())
+                ->first() : null;
 
             if (!$customer || !$link) {
                 $log->update([
@@ -140,7 +141,9 @@ class TelegramPackageNotificationService
             $latest=Package::find($package->id);
             if (!$latest || $latest->notification_revision!==$revision || $latest->customer_id!==$owner
                 || $latest->status!==$status || !TelegramCustomerLink::where('customer_id',$owner)
-                    ->where('chat_id',$link->chat_id)->exists()) {
+                    ->where('chat_id',$link->chat_id)->where('verified_customer_id', $customer->getKey())->exists()
+                || !Customer::whereKey($customer->getKey())->where('customer_id', $owner)
+                    ->whereRaw('LOWER(TRIM(status)) = ?', ['active'])->exists()) {
                 $log->update(['status'=>'failed','error'=>'Superseded or recipient changed']);
                 return;
             }

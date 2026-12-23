@@ -57,6 +57,8 @@ Route::prefix('v1')->group(function () {
 
     Route::middleware(['auth:sanctum', 'customer-account'])->group(function () {
         Route::get('/customer/me', [CustomerAuthController::class, 'me']);
+        Route::post('/customer/telegram/link-code', [CustomerAuthController::class, 'telegramLinkCode'])
+            ->middleware('throttle:5,1,hfl-customer-telegram-code');
         Route::post('/customer/profile/avatar', [CustomerAuthController::class, 'uploadAvatar'])
             ->middleware('throttle:hfl-customer-avatar');
         Route::post('/customer/logout', [CustomerAuthController::class, 'logout']);
