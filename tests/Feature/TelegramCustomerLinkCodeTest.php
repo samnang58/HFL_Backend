@@ -8,7 +8,6 @@ use App\Services\Telegram\TelegramAccountLinkService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
-use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class TelegramCustomerLinkCodeTest extends TestCase
@@ -26,8 +25,8 @@ class TelegramCustomerLinkCodeTest extends TestCase
         $this->postJson('/api/v1/customer/telegram/link-code')->assertUnauthorized();
         $customer = $this->customer();
         $other = $this->customer('TEST-OTHER');
-        Sanctum::actingAs($customer);
-        $response = $this->postJson('/api/v1/customer/telegram/link-code', ['customer_id' => $other->customer_id])->assertOk();
+        $token = $customer->createToken('hfl-customer', ['*'], now()->addDays(7))->plainTextToken;
+        $response = $this->withToken($token)->postJson('/api/v1/customer/telegram/link-code', ['customer_id' => $other->customer_id])->assertOk();
         $code = $response->json('data.code');
         $this->assertMatchesRegularExpression('/^[A-F0-9]{24}$/', $code);
         $this->assertDatabaseHas('telegram_customer_link_codes', ['customer_pk' => $customer->id, 'code_hash' => hash('sha256', $code)]);
