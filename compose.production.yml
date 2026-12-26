@@ -73,7 +73,7 @@ services:
       TELEGRAM_BOT_TOKEN: ''
       TELEGRAM_WEBHOOK_SECRET: ''
     volumes:
-      - app-storage:/var/www/html/storage
+      - app-storage:/app/storage
       - type: bind
         source: '${HFL_MYSQL_TLS_DIR:?Set private MySQL certificate directory}/ca.crt'
         target: /run/hfl/ca.crt
