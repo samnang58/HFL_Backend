@@ -54,6 +54,7 @@ class AppServiceProvider extends ServiceProvider
             'hfl-waybill-detail' => [10, 'staff'],
             'hfl-password-reset' => [5, 'staff'],
             'hfl-customer-avatar' => [10, 'customer'],
+            'hfl-customer-telegram-code' => [5, 'customer'],
             'hfl-package-upload' => [15, 'staff'],
             'hfl-khqr-upload' => [5, 'staff'],
             'hfl-finance-export' => [10, 'staff'],

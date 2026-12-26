@@ -11,82 +11,76 @@ use Illuminate\Support\Facades\DB;
 
 class TelegramAccountLinkService
 {
+    public function issueCustomerCode(Customer $customer): array
+    {
+        return DB::transaction(function () use ($customer) {
+            $customer = Customer::whereKey($customer->getKey())->lockForUpdate()->firstOrFail();
+            abort_unless($customer->hasUsableCustomerId() && strcasecmp(trim((string) $customer->status), 'active') === 0, 403);
+            $code = strtoupper(bin2hex(random_bytes(12)));
+            $expires = now()->addMinutes(5);
+            DB::table('telegram_customer_link_codes')->updateOrInsert(
+                ['customer_pk' => $customer->getKey()],
+                ['code_hash' => hash('sha256', $code), 'expires_at' => $expires, 'consumed_at' => null]
+            );
+            return ['code' => $code, 'expires_at' => $expires->toIso8601String()];
+        });
+    }
+
     public function linkCustomer(
         int|string $chatId,
         int|string $telegramUserId,
         ?string $username,
-        string $customerId
+        string $code
     ): array {
-        $customerId = strtoupper(trim($customerId));
-
-        if (!preg_match('/^[A-Z0-9_-]{3,40}$/', $customerId)) {
-            return ['ok' => false, 'message' => 'Customer ID មិនត្រឹមត្រូវទេ។'];
+        $code = strtoupper(trim($code));
+        $invalid = ['ok' => false, 'message' => 'Linking Code មិនត្រឹមត្រូវ ឬផុតកំណត់។ សូមបង្កើត Code ថ្មីក្នុង Customer Portal។'];
+        if (!preg_match('/^[A-F0-9]{24}$/D', $code) || (string) $chatId !== (string) $telegramUserId) {
+            return $invalid;
         }
 
-        return DB::transaction(function () use (
-            $chatId,
-            $telegramUserId,
-            $username,
-            $customerId
-        ) {
-            $customer = Customer::where('customer_id', $customerId)
-                ->lockForUpdate()
-                ->first();
-
-            if (!$customer || strtolower(trim((string) $customer->status)) !== 'active') {
-                return [
-                    'ok' => false,
-                    'message' => 'រកមិនឃើញ Customer ID ឬគណនីមិនសកម្មទេ។ សូមទាក់ទង HFL។',
-                ];
+        $hash = hash('sha256', $code);
+        return DB::transaction(function () use ($hash, $chatId, $telegramUserId, $username, $invalid) {
+            $candidate = DB::table('telegram_customer_link_codes')->where('code_hash', $hash)->first();
+            if (!$candidate) {
+                return $invalid;
             }
-
+            $customer = Customer::whereKey($candidate->customer_pk)->lockForUpdate()->first();
+            $valid = DB::table('telegram_customer_link_codes')
+                ->where('customer_pk', $candidate->customer_pk)->where('code_hash', $hash)
+                ->whereNull('consumed_at')->where('expires_at', '>', now())->lockForUpdate()->first();
+            if (!$valid || !$customer || !$customer->hasUsableCustomerId()
+                || strcasecmp(trim((string) $customer->status), 'active') !== 0) {
+                return $invalid;
+            }
             if (TelegramAdminLink::where('chat_id', (string) $chatId)->exists()) {
-                return [
-                    'ok' => false,
-                    'message' => 'Telegram គណនីនេះបានភ្ជាប់ជា Admin រួចហើយ។ មិនអាចប្រើជាគណនី Customer បានទេ។',
-                ];
+                return $invalid;
             }
 
-            $byCustomer = TelegramCustomerLink::where(
-                'customer_id',
-                $customerId
-            )->lockForUpdate()->first();
+            $byCustomer = TelegramCustomerLink::where('customer_id', $customer->customer_id)->lockForUpdate()->first();
+            $byChat = TelegramCustomerLink::where('chat_id', (string) $chatId)->lockForUpdate()->first();
+            $byVerified = TelegramCustomerLink::where('verified_customer_id', $customer->getKey())->lockForUpdate()->first();
 
-            $byChat = TelegramCustomerLink::where(
-                'chat_id',
-                (string) $chatId
-            )->lockForUpdate()->first();
-
-            if ($byCustomer || $byChat) {
-                if (
-                    $byCustomer &&
-                    $byChat &&
-                    $byCustomer->id === $byChat->id
-                ) {
-                    return [
-                        'ok' => true,
-                        'message' => 'គណនី Customer របស់អ្នកបានភ្ជាប់រួចហើយ។',
-                    ];
-                }
-
-                return [
-                    'ok' => false,
-                    'message' => 'Customer ID ឬ Telegram គណនីនេះបានភ្ជាប់រួចហើយ។ សូមទាក់ទង HFL ដើម្បីស្នើសុំ Reset។',
-                ];
+            if (($byChat && (!$byCustomer || $byChat->id !== $byCustomer->id))
+                || ($byVerified && (!$byCustomer || $byVerified->id !== $byCustomer->id))
+                || ($byCustomer && $byCustomer->verified_customer_id !== null
+                    && ((string) $byCustomer->verified_customer_id !== (string) $customer->getKey()
+                        || (string) $byCustomer->chat_id !== (string) $chatId
+                        || (string) $byCustomer->telegram_user_id !== (string) $telegramUserId))) {
+                return ['ok' => false, 'message' => 'Account already linked. សូមទាក់ទង HFL ដើម្បី Reset។'];
             }
 
-            TelegramCustomerLink::create([
-                'customer_id' => $customerId,
+            $link = $byCustomer ?? new TelegramCustomerLink();
+            $link->fill([
+                'customer_id' => $customer->customer_id,
+                'verified_customer_id' => $customer->getKey(),
                 'chat_id' => (string) $chatId,
                 'telegram_user_id' => (string) $telegramUserId,
                 'telegram_username' => $username,
                 'linked_at' => now(),
-            ]);
-
-            return [
-                'ok' => true,
-                'message' => "ភ្ជាប់គណនីបានជោគជ័យ! ✅\nCustomer ID: {$customerId}\nឥឡូវអ្នកអាចពិនិត្យកញ្ចប់ទំនិញរបស់អ្នកបានហើយ។",
-            ];
+            ])->save();
+            DB::table('telegram_customer_link_codes')->where('customer_pk', $customer->getKey())
+                ->update(['consumed_at' => now()]);
+            return ['ok' => true, 'message' => 'ភ្ជាប់គណនីបានជោគជ័យ! ✅ ឥឡូវអ្នកអាចតាមដានទំនិញរបស់អ្នកបាន។'];
         });
     }
 

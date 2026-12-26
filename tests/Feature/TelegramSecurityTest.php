@@ -114,6 +114,7 @@ class TelegramSecurityTest extends TestCase
 
         TelegramCustomerLink::create([
             'customer_id' => 'TEST-A',
+            'verified_customer_id' => Customer::where('customer_id', 'TEST-A')->firstOrFail()->id,
             'chat_id' => '900001',
             'telegram_user_id' => '900001',
             'linked_at' => now(),
@@ -134,6 +135,14 @@ class TelegramSecurityTest extends TestCase
             ->assertOk();
 
         Http::assertNothingSent();
+    }
+
+    public function test_legacy_link_cannot_view_package(): void
+    {
+        $this->makeCustomer();
+        TelegramCustomerLink::query()->update(['verified_customer_id' => null]);
+        $this->webhook('TRACK-TEST-A')->assertOk();
+        Http::assertNotSent(fn ($request) => str_contains((string) ($request->data()['text'] ?? ''), 'Customer ID: TEST-A'));
     }
 
     public function test_customer_can_view_own_package(): void
