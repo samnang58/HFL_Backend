@@ -1,0 +1,116 @@
+name: Backup Restore CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-backup-restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install encryption utility and pull matching MySQL clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age
+          docker pull mysql:8.4
+      - name: Verify encrypted backup and isolated restore with synthetic data only
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export CI_DIR="$(mktemp -d)"
+          cleanup() {
+            docker rm -fv hfl-backup-source >/dev/null 2>&1 || true
+            docker network rm hfl-backup-ci >/dev/null 2>&1 || true
+            rm -rf "$CI_DIR"
+          }
+          trap cleanup EXIT
+          mkdir -p "$CI_DIR/tls" "$CI_DIR/bin" "$CI_DIR/backups"
+          # Temporary certificates are only for this disconnected synthetic drill.
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=HFL-CI-CA \
+            -keyout "$CI_DIR/ca.key" -out "$CI_DIR/tls/ca.crt" 2>/dev/null
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=hfl-backup-source \
+            -keyout "$CI_DIR/tls/server.key" -out "$CI_DIR/server.csr" 2>/dev/null
+          printf 'subjectAltName=DNS:hfl-backup-source\nextendedKeyUsage=serverAuth\n' > "$CI_DIR/server.ext"
+          openssl x509 -req -in "$CI_DIR/server.csr" -CA "$CI_DIR/tls/ca.crt" -CAkey "$CI_DIR/ca.key" \
+            -CAcreateserial -days 1 -extfile "$CI_DIR/server.ext" -out "$CI_DIR/tls/server.crt" 2>/dev/null
+          chmod 755 "$CI_DIR/tls"
+          chmod 644 "$CI_DIR/tls/"*
+          rootpass="$(openssl rand -hex 32)"
+          printf '[client]\nhost=hfl-backup-source\nuser=root\npassword=%s\n' "$rootpass" > "$CI_DIR/client.cnf"
+          docker network create --internal hfl-backup-ci
+          docker run -d --name hfl-backup-source --network hfl-backup-ci \
+            -e MYSQL_ROOT_PASSWORD="$rootpass" -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=hfl_backup_ci \
+            -v "$CI_DIR/tls:/tls:ro" mysql:8.4 \
+            --mysqlx=OFF --skip-log-bin --require-secure-transport=ON \
+            --ssl-ca=/tls/ca.crt --ssl-cert=/tls/server.crt --ssl-key=/tls/server.key
+          # Same MySQL version for dump clients. All client traffic stays on the internal network.
+          for cmd in mysql mysqldump; do
+            cat > "$CI_DIR/bin/$cmd" <<'WRAPPER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec docker run --rm -i --network hfl-backup-ci --entrypoint "$(basename "$0")" \
+            -v "$CI_DIR:$CI_DIR:ro" mysql:8.4 "$@"
+          WRAPPER
+            chmod 700 "$CI_DIR/bin/$cmd"
+          done
+          export PATH="$CI_DIR/bin:$PATH"
+          export HFL_BACKUP_DB=hfl_backup_ci
+          export HFL_BACKUP_DIR="$CI_DIR/backups"
+          export HFL_BACKUP_CNF="$CI_DIR/client.cnf"
+          export HFL_BACKUP_CA="$CI_DIR/tls/ca.crt"
+          export HFL_RESTORE_IDENTITY="$CI_DIR/restore.key"
+          export HFL_TMPFS_SIZE=1g
+          age-keygen -o "$HFL_RESTORE_IDENTITY"
+          export HFL_BACKUP_RECIPIENT="$(age-keygen -y "$HFL_RESTORE_IDENTITY")"
+          mysql_args=(--defaults-file="$HFL_BACKUP_CNF" --protocol=TCP --ssl-mode=VERIFY_IDENTITY --ssl-ca="$HFL_BACKUP_CA" "$HFL_BACKUP_DB")
+          ready=false
+          for attempt in $(seq 1 60); do
+            if mysql "${mysql_args[@]}" -e 'SELECT 1' >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          mysql "${mysql_args[@]}" <<'SQL'
+          CREATE TABLE users (id BIGINT PRIMARY KEY, label VARCHAR(80)) ENGINE=InnoDB;
+          CREATE TABLE customers (id BIGINT PRIMARY KEY, label VARCHAR(80)) ENGINE=InnoDB;
+          CREATE TABLE packages (id BIGINT PRIMARY KEY, customer_id BIGINT, bytes BLOB, FOREIGN KEY (customer_id) REFERENCES customers(id)) ENGINE=InnoDB;
+          CREATE TABLE invoices (id BIGINT PRIMARY KEY, amount DECIMAL(12,2)) ENGINE=InnoDB;
+          CREATE TABLE payments (id BIGINT PRIMARY KEY, amount DECIMAL(12,2)) ENGINE=InnoDB;
+          INSERT INTO users VALUES (1,'Synthetic staff');
+          INSERT INTO customers VALUES (1,'សាកល្បង HFL');
+          INSERT INTO packages VALUES (1,1,0x00FF4142),(2,1,NULL);
+          INSERT INTO invoices VALUES (1,123.45);
+          INSERT INTO payments VALUES (1,12.34);
+          SQL
+          bash scripts/hfl-backup-verify.sh
+          mapfile -t results < <(find "$HFL_BACKUP_DIR" -name status -type f)
+          test "${#results[@]}" = 1
+          result="$(dirname "${results[0]}")"
+          grep -q '^VERIFIED ' "$result/status"
+          test "$(cat "$result/counts.txt")" = "$(printf '1\n1\n2\n1\n1')"
+          test -s "$result/artifact.sha256"
+          test -s "$result/table-check.txt"
+          test -s "$result/snapshot.sql.gz.age"
+          # Confirm a damaged ciphertext does not decrypt successfully.
+          python3 - "$result/snapshot.sql.gz.age" "$CI_DIR/damaged.age" <<'PY'
+          import pathlib, sys
+          ciphertext = bytearray(pathlib.Path(sys.argv[1]).read_bytes())
+          ciphertext[-1] ^= 1
+          pathlib.Path(sys.argv[2]).write_bytes(ciphertext)
+          PY
+          if age -d -i "$HFL_RESTORE_IDENTITY" "$CI_DIR/damaged.age" >/dev/null 2>&1; then
+            echo 'Damaged encrypted backup was accepted'
+            exit 1
+          fi
+          echo 'Encrypted backup, isolated restore, row counts and tamper rejection verified.'
