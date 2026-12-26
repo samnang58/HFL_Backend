@@ -69,3 +69,96 @@ jobs:
             }
             echo "Health, guest JSON 401 and blocked paths passed.\n";
           '
+
+      - name: Test MySQL 8.4 migrations and customer authentication through Nginx
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -fv hfl-backend hfl-php hfl-mysql-ci >/dev/null 2>&1 || true
+            docker network rm hfl-mysql-runtime-ci >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker pull mysql:8.4
+          docker network create --internal hfl-mysql-runtime-ci
+          key="base64:$(openssl rand -base64 32)"
+          dbpass="$(openssl rand -hex 32)"
+          rootpass="$(openssl rand -hex 32)"
+          customerpass="$(openssl rand -hex 24)"
+          docker run -d --name hfl-mysql-ci --network hfl-mysql-runtime-ci \
+            -e MYSQL_ROOT_PASSWORD="$rootpass" -e MYSQL_DATABASE=hfl_runtime_ci \
+            -e MYSQL_USER=hfl_ci -e MYSQL_PASSWORD="$dbpass" \
+            mysql:8.4 --mysqlx=OFF --skip-log-bin --local-infile=OFF
+          docker run -d --name hfl-php --network hfl-mysql-runtime-ci \
+            -e APP_ENV=testing -e APP_DEBUG=false -e APP_KEY="$key" \
+            -e DB_CONNECTION=mysql -e DB_HOST=hfl-mysql-ci -e DB_PORT=3306 \
+            -e DB_DATABASE=hfl_runtime_ci -e DB_USERNAME=hfl_ci -e DB_PASSWORD="$dbpass" \
+            -e CACHE_STORE=database -e SESSION_DRIVER=database -e QUEUE_CONNECTION=database \
+            hfl-php:production-ci
+          ready=false
+          for attempt in $(seq 1 60); do
+            if docker exec hfl-php php -r 'new PDO("mysql:host=hfl-mysql-ci;dbname=hfl_runtime_ci", getenv("DB_USERNAME"), getenv("DB_PASSWORD"));' >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          docker exec hfl-php php artisan migrate --force --no-interaction
+          docker exec -i -e HFL_CI_CUSTOMER_PASSWORD="$customerpass" hfl-php php <<'PHP'
+          <?php
+          require '/app/vendor/autoload.php';
+          $app = require '/app/bootstrap/app.php';
+          $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+          $db = Illuminate\Support\Facades\DB::connection();
+          if ($db->getDriverName() !== 'mysql' || $db->getDatabaseName() !== 'hfl_runtime_ci') {
+              throw new RuntimeException('Unexpected database connection');
+          }
+          $cache = Illuminate\Support\Facades\Cache::store('database');
+          $cache->put('runtime-ci-probe', 'ok', 60);
+          if ($cache->get('runtime-ci-probe') !== 'ok') { throw new RuntimeException('Database cache check failed'); }
+          $cache->forget('runtime-ci-probe');
+          App\Models\Customer::create([
+              'customer_id' => 'HFL-RUNTIME-CI',
+              'username' => 'hfl-runtime-ci',
+              'full_name' => 'Synthetic Runtime Customer',
+              'status' => 'Active',
+              'password' => Illuminate\Support\Facades\Hash::make(getenv('HFL_CI_CUSTOMER_PASSWORD')),
+          ]);
+          PHP
+          docker run -d --name hfl-backend --network hfl-mysql-runtime-ci hfl-api:production-ci
+          ready=false
+          for attempt in $(seq 1 30); do
+            if docker exec hfl-backend wget -q -O /dev/null http://127.0.0.1:8080/up; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          docker exec -i -e HFL_CI_CUSTOMER_PASSWORD="$customerpass" hfl-php php <<'PHP'
+          <?php
+          function request(string $method, string $path, int $expected, ?array $payload = null, ?string $token = null): array {
+              $headers = "Accept: application/json\r\nContent-Type: application/json\r\n";
+              if ($token !== null) { $headers .= "Authorization: Bearer $token\r\n"; }
+              $options = ['method' => $method, 'header' => $headers, 'ignore_errors' => true, 'follow_location' => 0, 'timeout' => 15];
+              if ($payload !== null) { $options['content'] = json_encode($payload, JSON_THROW_ON_ERROR); }
+              $body = file_get_contents('http://hfl-backend:8080/api/v1/customer/'.$path, false, stream_context_create(['http' => $options]));
+              if ($body === false || !preg_match('~^HTTP/\S+ '. $expected .'\b~', $http_response_header[0] ?? '') || !str_starts_with($body, '{')) {
+                  throw new RuntimeException('Unexpected response: '.$method.' '.$path.' expected '.$expected.' got '.($http_response_header[0] ?? 'none'));
+              }
+              return json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+          }
+          request('GET', 'me', 401);
+          request('POST', 'login', 401, ['username' => 'hfl-runtime-ci', 'password' => 'incorrect']);
+          $login = request('POST', 'login', 200, ['username' => 'hfl-runtime-ci', 'password' => getenv('HFL_CI_CUSTOMER_PASSWORD')]);
+          $token = $login['data']['token'] ?? null;
+          if (!is_string($token) || $token === '') { throw new RuntimeException('Missing authentication token'); }
+          $profile = request('GET', 'me', 200, null, $token)['data'] ?? [];
+          if (($profile['customer_id'] ?? null) !== 'HFL-RUNTIME-CI' || array_key_exists('password', $profile)) { throw new RuntimeException('Invalid customer profile'); }
+          $link = request('POST', 'telegram/link-code', 200, [], $token)['data']['code'] ?? '';
+          if (!preg_match('/^[A-F0-9]{24}$/', $link)) { throw new RuntimeException('Invalid verification code'); }
+          request('POST', 'logout', 200, [], $token);
+          request('GET', 'me', 401, null, $token);
+          echo "MySQL migrations, database cache, login, profile, Telegram link-code and logout passed.\n";
+          PHP
