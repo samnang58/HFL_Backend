@@ -1,0 +1,71 @@
+name: Production Runtime CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build both production candidate images
+        run: |
+          docker build -f Dockerfile.production --target php-runtime -t hfl-php:production-ci .
+          docker build -f Dockerfile.production --target api-gateway -t hfl-api:production-ci .
+      - name: Test private runtime without external services or live data
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f hfl-backend hfl-php >/dev/null 2>&1 || true
+            docker network rm hfl-runtime-ci >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker network create --internal hfl-runtime-ci
+          key="base64:$(openssl rand -base64 32)"
+          docker run -d --name hfl-php --network hfl-runtime-ci \
+            -e APP_ENV=testing -e APP_DEBUG=false -e APP_KEY="$key" \
+            -e DB_CONNECTION=sqlite -e DB_DATABASE=:memory: \
+            -e CACHE_STORE=array -e SESSION_DRIVER=array -e QUEUE_CONNECTION=sync \
+            hfl-php:production-ci
+          docker run -d --name hfl-backend --network hfl-runtime-ci hfl-api:production-ci
+          docker exec hfl-backend nginx -t
+          ready=false
+          for attempt in $(seq 1 30); do
+            if docker exec hfl-backend wget -q -O /dev/null http://127.0.0.1:8080/up; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          docker exec hfl-php php -r '
+            $get = function ($path) {
+                $context = stream_context_create(["http" => ["ignore_errors" => true, "follow_location" => 0, "timeout" => 10, "header" => "Accept: application/json\r\n"]]);
+                $body = file_get_contents("http://hfl-backend:8080".$path, false, $context);
+                if ($body === false) { throw new RuntimeException("HTTP request failed: ".$path); }
+                return [$body, $http_response_header ?? []];
+            };
+            [$body, $headers] = $get("/api/v1/customer/me");
+            if (!preg_match("~^HTTP/\\S+ 401\\b~", $headers[0] ?? "")
+                || !preg_match("~^Content-Type: application/json\\b~im", implode("\n", $headers))
+                || !str_starts_with($body, "{")
+                || !isset(json_decode($body, true, 512, JSON_THROW_ON_ERROR)["message"])) {
+                throw new RuntimeException("Protected API did not return clean JSON 401");
+            }
+            foreach (["/.env", "/storage/probe.txt", "/uploads/probe.php", "/api/v1/telegram/webhook", "/api/partner/china/probe"] as $path) {
+                [, $headers] = $get($path);
+                if (!preg_match("~^HTTP/\\S+ 404\\b~", $headers[0] ?? "")) {
+                    throw new RuntimeException("Blocked path was not denied: ".$path);
+                }
+            }
+            echo "Health, guest JSON 401 and blocked paths passed.\n";
+          '
