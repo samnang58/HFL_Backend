@@ -50,7 +50,13 @@ decode | sandbox_mysql --binary-mode
 restored="$(docker exec "$cid" sh -c 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysqldump -uroot "$@" "$MYSQL_DATABASE"' sh "${opts[@]}" | python3 -I "$tool")"
 [[ "$restored" = "$digest" ]] || { echo 'STOP restored dump differs, review before use'; exit 1; }
 sandbox_mysql -e 'SELECT COUNT(*) FROM users; SELECT COUNT(*) FROM customers; SELECT COUNT(*) FROM packages; SELECT COUNT(*) FROM invoices; SELECT COUNT(*) FROM payments;' </dev/null > "$dir/counts.txt"
-docker exec "$cid" sh -c 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysqlcheck -uroot --check "$MYSQL_DATABASE"' > "$dir/table-check.txt"
+# mysql:8.4 may omit mysqlcheck. Use the equivalent server-side CHECK TABLE
+# on every restored base table, and require an explicit OK for every check.
+check_count="$(sandbox_mysql -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND TABLE_TYPE='BASE TABLE'" </dev/null)"
+[[ "$check_count" =~ ^[1-9][0-9]*$ ]]
+[[ "$(sandbox_mysql -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND TABLE_NAME NOT REGEXP '^[A-Za-z0-9_]+$'" </dev/null)" = 0 ]]
+sandbox_mysql -e "SELECT CONCAT('CHECK TABLE ',CHAR(96),TABLE_NAME,CHAR(96),';') FROM information_schema.tables WHERE table_schema=DATABASE() AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME" </dev/null | sandbox_mysql > "$dir/table-check.txt"
+awk -F '\t' -v expected="$check_count" 'NF != 4 || $2 != "check" || $3 != "status" || $4 != "OK" { bad=1 } END { exit (bad || NR != expected) }' "$dir/table-check.txt" || { echo 'STOP restored table check failed'; exit 1; }
 openssl dgst -sha256 "$dir/snapshot.sql.gz.age" > "$dir/artifact.sha256"
 printf 'VERIFIED %s\n' "$(date -u +%FT%TZ)" > "$dir/status"
 cat "$dir/status"

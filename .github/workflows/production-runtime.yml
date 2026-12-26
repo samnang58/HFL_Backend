@@ -1,0 +1,244 @@
+name: Production Runtime CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build both production candidate images
+        run: |
+          docker build -f Dockerfile.production --target php-runtime -t hfl-php:production-ci .
+          docker build -f Dockerfile.production --target api-gateway -t hfl-api:production-ci .
+      - name: Test private runtime without external services or live data
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f hfl-backend hfl-php >/dev/null 2>&1 || true
+            docker network rm hfl-runtime-ci >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker network create --internal hfl-runtime-ci
+          key="base64:$(openssl rand -base64 32)"
+          docker run -d --name hfl-php --network hfl-runtime-ci \
+            -e APP_ENV=testing -e APP_DEBUG=false -e APP_KEY="$key" \
+            -e DB_CONNECTION=sqlite -e DB_DATABASE=:memory: \
+            -e CACHE_STORE=array -e SESSION_DRIVER=array -e QUEUE_CONNECTION=sync \
+            hfl-php:production-ci
+          docker run -d --name hfl-backend --network hfl-runtime-ci hfl-api:production-ci
+          docker exec hfl-backend nginx -t
+          ready=false
+          for attempt in $(seq 1 30); do
+            if docker exec hfl-backend wget -q -O /dev/null http://127.0.0.1:8080/up; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          docker exec hfl-php php -r '
+            $get = function ($path) {
+                $context = stream_context_create(["http" => ["ignore_errors" => true, "follow_location" => 0, "timeout" => 10, "header" => "Accept: application/json\r\n"]]);
+                $body = file_get_contents("http://hfl-backend:8080".$path, false, $context);
+                if ($body === false) { throw new RuntimeException("HTTP request failed: ".$path); }
+                return [$body, $http_response_header ?? []];
+            };
+            [$body, $headers] = $get("/api/v1/customer/me");
+            if (!preg_match("~^HTTP/\\S+ 401\\b~", $headers[0] ?? "")
+                || !preg_match("~^Content-Type: application/json\\b~im", implode("\n", $headers))
+                || !str_starts_with($body, "{")
+                || !isset(json_decode($body, true, 512, JSON_THROW_ON_ERROR)["message"])) {
+                throw new RuntimeException("Protected API did not return clean JSON 401");
+            }
+            foreach (["/.env", "/storage/probe.txt", "/uploads/probe.php", "/api/v1/telegram/webhook", "/api/partner/china/probe"] as $path) {
+                [, $headers] = $get($path);
+                if (!preg_match("~^HTTP/\\S+ 404\\b~", $headers[0] ?? "")) {
+                    throw new RuntimeException("Blocked path was not denied: ".$path);
+                }
+            }
+            echo "Health, guest JSON 401 and blocked paths passed.\n";
+          '
+
+      - name: Test MySQL 8.4 migrations and customer authentication through Nginx
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -fv hfl-backend hfl-php hfl-mysql-ci >/dev/null 2>&1 || true
+            docker network rm hfl-mysql-runtime-ci >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker pull mysql:8.4
+          docker network create --internal hfl-mysql-runtime-ci
+          key="base64:$(openssl rand -base64 32)"
+          dbpass="$(openssl rand -hex 32)"
+          rootpass="$(openssl rand -hex 32)"
+          customerpass="$(openssl rand -hex 24)"
+          docker run -d --name hfl-mysql-ci --network hfl-mysql-runtime-ci \
+            -e MYSQL_ROOT_PASSWORD="$rootpass" -e MYSQL_DATABASE=hfl_runtime_ci \
+            -e MYSQL_USER=hfl_ci -e MYSQL_PASSWORD="$dbpass" \
+            mysql:8.4 --mysqlx=OFF --skip-log-bin --local-infile=OFF
+          docker run -d --name hfl-php --network hfl-mysql-runtime-ci \
+            -e APP_ENV=testing -e APP_DEBUG=false -e APP_KEY="$key" \
+            -e DB_CONNECTION=mysql -e DB_HOST=hfl-mysql-ci -e DB_PORT=3306 \
+            -e DB_DATABASE=hfl_runtime_ci -e DB_USERNAME=hfl_ci -e DB_PASSWORD="$dbpass" \
+            -e CACHE_STORE=database -e SESSION_DRIVER=database -e QUEUE_CONNECTION=database \
+            hfl-php:production-ci
+          ready=false
+          for attempt in $(seq 1 60); do
+            if docker exec hfl-php php -r 'new PDO("mysql:host=hfl-mysql-ci;dbname=hfl_runtime_ci", getenv("DB_USERNAME"), getenv("DB_PASSWORD"));' >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          docker exec hfl-php php artisan migrate --force --no-interaction
+          docker exec -i -e HFL_CI_CUSTOMER_PASSWORD="$customerpass" hfl-php php <<'PHP'
+          <?php
+          require '/app/vendor/autoload.php';
+          $app = require '/app/bootstrap/app.php';
+          $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+          $db = Illuminate\Support\Facades\DB::connection();
+          if ($db->getDriverName() !== 'mysql' || $db->getDatabaseName() !== 'hfl_runtime_ci') {
+              throw new RuntimeException('Unexpected database connection');
+          }
+          $cache = Illuminate\Support\Facades\Cache::store('database');
+          $cache->put('runtime-ci-probe', 'ok', 60);
+          if ($cache->get('runtime-ci-probe') !== 'ok') { throw new RuntimeException('Database cache check failed'); }
+          $cache->forget('runtime-ci-probe');
+          App\Models\Customer::create([
+              'customer_id' => 'HFL-RUNTIME-CI',
+              'username' => 'hfl-runtime-ci',
+              'full_name' => 'Synthetic Runtime Customer',
+              'status' => 'Active',
+              'password' => Illuminate\Support\Facades\Hash::make(getenv('HFL_CI_CUSTOMER_PASSWORD')),
+          ]);
+          PHP
+          docker run -d --name hfl-backend --network hfl-mysql-runtime-ci hfl-api:production-ci
+          ready=false
+          for attempt in $(seq 1 30); do
+            if docker exec hfl-backend wget -q -O /dev/null http://127.0.0.1:8080/up; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          docker exec -i -e HFL_CI_CUSTOMER_PASSWORD="$customerpass" hfl-php php <<'PHP'
+          <?php
+          function request(string $method, string $path, int $expected, ?array $payload = null, ?string $token = null): array {
+              $headers = "Accept: application/json\r\nContent-Type: application/json\r\n";
+              if ($token !== null) { $headers .= "Authorization: Bearer $token\r\n"; }
+              $options = ['method' => $method, 'header' => $headers, 'ignore_errors' => true, 'follow_location' => 0, 'timeout' => 15];
+              if ($payload !== null) { $options['content'] = json_encode($payload, JSON_THROW_ON_ERROR); }
+              $body = file_get_contents('http://hfl-backend:8080/api/v1/customer/'.$path, false, stream_context_create(['http' => $options]));
+              if ($body === false || !preg_match('~^HTTP/\S+ '. $expected .'\b~', $http_response_header[0] ?? '') || !str_starts_with($body, '{')) {
+                  throw new RuntimeException('Unexpected response: '.$method.' '.$path.' expected '.$expected.' got '.($http_response_header[0] ?? 'none'));
+              }
+              return json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+          }
+          request('GET', 'me', 401);
+          request('POST', 'login', 401, ['username' => 'hfl-runtime-ci', 'password' => 'incorrect']);
+          $login = request('POST', 'login', 200, ['username' => 'hfl-runtime-ci', 'password' => getenv('HFL_CI_CUSTOMER_PASSWORD')]);
+          $token = $login['data']['token'] ?? null;
+          if (!is_string($token) || $token === '') { throw new RuntimeException('Missing authentication token'); }
+          $profile = request('GET', 'me', 200, null, $token)['data'] ?? [];
+          if (($profile['customer_id'] ?? null) !== 'HFL-RUNTIME-CI' || array_key_exists('password', $profile)) { throw new RuntimeException('Invalid customer profile'); }
+          $link = request('POST', 'telegram/link-code', 200, [], $token)['data']['code'] ?? '';
+          if (!preg_match('/^[A-F0-9]{24}$/', $link)) { throw new RuntimeException('Invalid verification code'); }
+          request('POST', 'logout', 200, [], $token);
+          request('GET', 'me', 401, null, $token);
+          echo "MySQL migrations, database cache, login, profile, Telegram link-code and logout passed.\n";
+          PHP
+
+      - name: Check out reviewed frontend revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: samnang58/HFL_Frontend
+          ref: b083306117afb733e9860c688a758cc2d09496ec
+          path: .compose-ci-frontend
+          persist-credentials: false
+      - name: Build reviewed frontend for Compose smoke test
+        run: docker build -t hfl-frontend:compose-ci .compose-ci-frontend
+      - name: Test actual production Compose with synthetic MySQL TLS
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export HFL_MYSQL_IMAGE=mysql:8.4
+          export HFL_PHP_IMAGE=hfl-php:production-ci
+          export HFL_GATEWAY_IMAGE=hfl-api:production-ci
+          export HFL_FRONTEND_IMAGE=hfl-frontend:compose-ci
+          export HFL_APP_URL=https://hfl-ci.invalid
+          ci_dir="$(mktemp -d)"
+          export HFL_MYSQL_TLS_DIR="$ci_dir/tls"
+          export HFL_MYSQL_ENV_FILE="$ci_dir/mysql.env"
+          export HFL_APP_ENV_FILE="$ci_dir/app.env"
+          compose=(docker compose -p hfl-compose-ci -f compose.production.yml)
+          cleanup() {
+            "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
+            sudo rm -rf "$ci_dir"
+          }
+          trap cleanup EXIT
+          docker pull "$HFL_MYSQL_IMAGE"
+          mkdir "$HFL_MYSQL_TLS_DIR"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=HFL-Compose-CI-CA \
+            -keyout "$ci_dir/ca.key" -out "$HFL_MYSQL_TLS_DIR/ca.crt" 2>/dev/null
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=hfl-db \
+            -keyout "$HFL_MYSQL_TLS_DIR/server.key" -out "$ci_dir/server.csr" 2>/dev/null
+          printf 'subjectAltName=DNS:hfl-db\nextendedKeyUsage=serverAuth\n' > "$ci_dir/server.ext"
+          openssl x509 -req -in "$ci_dir/server.csr" -CA "$HFL_MYSQL_TLS_DIR/ca.crt" -CAkey "$ci_dir/ca.key" \
+            -CAcreateserial -days 1 -extfile "$ci_dir/server.ext" -out "$HFL_MYSQL_TLS_DIR/server.crt" 2>/dev/null
+          chmod 755 "$HFL_MYSQL_TLS_DIR"
+          chmod 644 "$HFL_MYSQL_TLS_DIR/ca.crt" "$HFL_MYSQL_TLS_DIR/server.crt"
+          mysql_uid="$(docker run --rm --entrypoint id "$HFL_MYSQL_IMAGE" -u mysql)"
+          sudo chown "$mysql_uid" "$HFL_MYSQL_TLS_DIR/server.key"
+          sudo chmod 600 "$HFL_MYSQL_TLS_DIR/server.key"
+          rootpass="$(openssl rand -hex 32)"
+          dbpass="$(openssl rand -hex 32)"
+          key="base64:$(openssl rand -base64 32)"
+          printf 'MYSQL_ROOT_PASSWORD=%s\nMYSQL_DATABASE=hfl_compose_ci\nMYSQL_USER=hfl_ci\nMYSQL_PASSWORD=%s\n' "$rootpass" "$dbpass" > "$HFL_MYSQL_ENV_FILE"
+          printf 'APP_KEY=%s\nDB_DATABASE=hfl_compose_ci\nDB_USERNAME=hfl_ci\nDB_PASSWORD=%s\nLOG_CHANNEL=stderr\n' "$key" "$dbpass" > "$HFL_APP_ENV_FILE"
+          "${compose[@]}" config --quiet
+          "${compose[@]}" up -d --pull never
+          ready=false
+          for attempt in $(seq 1 60); do
+            if "${compose[@]}" exec -T hfl-php php -r '
+              require "/app/vendor/autoload.php";
+              $app = require "/app/bootstrap/app.php";
+              $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+              $db = Illuminate\Support\Facades\DB::connection();
+              if ($db->getDatabaseName() !== "hfl_compose_ci" || empty($db->selectOne("SHOW SESSION STATUS LIKE ".chr(39)."Ssl_cipher".chr(39))->Value)) exit(1);
+            ' >/dev/null 2>&1; then ready=true; break; fi
+            sleep 2
+          done
+          test "$ready" = true
+          "${compose[@]}" exec -T hfl-php php artisan migrate --force --no-interaction
+          "${compose[@]}" exec -T hfl-php php artisan hfl:readiness
+          "${compose[@]}" exec -T -u www-data hfl-php sh -c 'test -w /app/storage/app && touch /app/storage/app/compose-ci-probe && rm /app/storage/app/compose-ci-probe'
+          curl --fail --silent --show-error --retry 10 --retry-connrefused http://127.0.0.1:18080/login -o "$ci_dir/frontend.html"
+          grep -qi '<html' "$ci_dir/frontend.html"
+          status="$(curl -sS -o "$ci_dir/api.json" -w '%{http_code}' -H 'Accept: application/json' http://127.0.0.1:18080/api/v1/customer/me)"
+          test "$status" = 401
+          python3 -c 'import json,sys; assert "message" in json.load(open(sys.argv[1]))' "$ci_dir/api.json"
+          for path in /api/v1/telegram/webhook /api/partner/china/probe; do
+            test "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080$path")" = 404
+          done
+          for service in hfl-db hfl-php hfl-backend; do
+            cid="$("${compose[@]}" ps -q "$service")"
+            test -n "$cid"
+            test "$(docker inspect -f '{{len .HostConfig.PortBindings}}' "$cid")" = 0
+          done
+          echo 'Compose: production Laravel readiness, TLS, migrations, frontend and protected API passed.'

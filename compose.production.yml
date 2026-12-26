@@ -1,0 +1,110 @@
+# Review candidate only. Do not deploy against existing HFL databases.
+# All images and external secret/certificate files must be prepared separately.
+name: hfl-production-candidate
+x-logging: &bounded-logging
+  driver: json-file
+  options:
+    max-size: '10m'
+    max-file: '3'
+services:
+  hfl-db:
+    image: '${HFL_MYSQL_IMAGE:?Set approved MySQL 8.4 image digest}'
+    pull_policy: never
+    restart: unless-stopped
+    env_file: '${HFL_MYSQL_ENV_FILE:?Set private MySQL env file}'
+    environment:
+      MYSQL_ROOT_HOST: localhost
+    command:
+      - --require-secure-transport=ON
+      - --ssl-ca=/run/mysql-tls/ca.crt
+      - --ssl-cert=/run/mysql-tls/server.crt
+      - --ssl-key=/run/mysql-tls/server.key
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - type: bind
+        source: '${HFL_MYSQL_TLS_DIR:?Set private MySQL certificate directory}'
+        target: /run/mysql-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [data]
+    logging: *bounded-logging
+  hfl-php:
+    image: '${HFL_PHP_IMAGE:?Set reviewed PHP image tag}'
+    pull_policy: never
+    restart: unless-stopped
+    env_file: '${HFL_APP_ENV_FILE:?Set private Laravel env file}'
+    environment:
+      APP_ENV: production
+      APP_DEBUG: 'false'
+      APP_URL: '${HFL_APP_URL:?Set final HTTPS application URL}'
+      DB_CONNECTION: mysql
+      DB_HOST: hfl-db
+      DB_PORT: '3306'
+      DB_SOCKET: ''
+      CACHE_STORE: database
+      SESSION_DRIVER: database
+      QUEUE_CONNECTION: database
+      HFL_MYSQL_TLS_REQUIRED: 'true'
+      MYSQL_ATTR_SSL_CA: /run/hfl/ca.crt
+      HFL_CN_PARTNER_APPROVED: 'false'
+      HFL_CN_PRODUCTION: 'false'
+      HFL_CN_AUTO: 'false'
+      HFL_CN_AUTO_CREATE: 'false'
+      HFL_CN_REPAIR_MEDIA: 'false'
+      HFL_CN_REVIEW: 'false'
+      HFL_CN_SCHEDULE: 'false'
+      HFL_CN_RECEIVE: 'false'
+      HFL_CN_PUSH: 'false'
+      HFL_YC_INTEGRITY_AUDIT: 'false'
+      HFL_YC_MONITOR_ENABLED: 'false'
+      HFL_YC_QUERY_REVIEW: 'false'
+      HFL_YC_PHOTO_WORKER: 'false'
+      HFL_YC_PHOTO_REVIEW: 'false'
+      HFL_YC_PHOTO_HOSTS: ''
+      HFL_YC_LOGISTICS_REVIEW: 'false'
+      HFL_YC_CUSTOMER_REVIEW: 'false'
+      HFL_YC_RECEIVE_ENABLED: 'false'
+      HFL_YC_INBOUND_TOKEN: ''
+      HFL_ERPNEXT_PIPELINE_ENABLED: 'false'
+      HFL_CHINA_SYNC_ENABLED: 'false'
+      CHINA_CUSTOMER_SYNC_ENABLED: 'false'
+      CHINA_WAYBILL_BACKGROUND_SUBMISSION_ENABLED: 'false'
+      TELEGRAM_BOT_TOKEN: ''
+      TELEGRAM_WEBHOOK_SECRET: ''
+    volumes:
+      - app-storage:/app/storage
+      - type: bind
+        source: '${HFL_MYSQL_TLS_DIR:?Set private MySQL certificate directory}/ca.crt'
+        target: /run/hfl/ca.crt
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [data, api]
+    depends_on: [hfl-db]
+    logging: *bounded-logging
+  hfl-backend:
+    image: '${HFL_GATEWAY_IMAGE:?Set reviewed API gateway image tag}'
+    pull_policy: never
+    restart: unless-stopped
+    networks: [api, edge]
+    depends_on: [hfl-php]
+    logging: *bounded-logging
+  hfl-frontend:
+    image: '${HFL_FRONTEND_IMAGE:?Set reviewed React image tag}'
+    pull_policy: never
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:18080:80'
+    networks: [edge]
+    depends_on: [hfl-backend]
+    logging: *bounded-logging
+networks:
+  data:
+    internal: true
+  api:
+    internal: true
+  edge: {}
+volumes:
+  mysql-data: {}
+  app-storage: {}
