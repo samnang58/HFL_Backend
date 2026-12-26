@@ -162,3 +162,83 @@ jobs:
           request('GET', 'me', 401, null, $token);
           echo "MySQL migrations, database cache, login, profile, Telegram link-code and logout passed.\n";
           PHP
+
+      - name: Check out reviewed frontend revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: samnang58/HFL_Frontend
+          ref: b083306117afb733e9860c688a758cc2d09496ec
+          path: .compose-ci-frontend
+          persist-credentials: false
+      - name: Build reviewed frontend for Compose smoke test
+        run: docker build -t hfl-frontend:compose-ci .compose-ci-frontend
+      - name: Test actual production Compose with synthetic MySQL TLS
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export HFL_MYSQL_IMAGE=mysql:8.4
+          export HFL_PHP_IMAGE=hfl-php:production-ci
+          export HFL_GATEWAY_IMAGE=hfl-api:production-ci
+          export HFL_FRONTEND_IMAGE=hfl-frontend:compose-ci
+          export HFL_APP_URL=https://hfl-ci.invalid
+          ci_dir="$(mktemp -d)"
+          export HFL_MYSQL_TLS_DIR="$ci_dir/tls"
+          export HFL_MYSQL_ENV_FILE="$ci_dir/mysql.env"
+          export HFL_APP_ENV_FILE="$ci_dir/app.env"
+          compose=(docker compose -p hfl-compose-ci -f compose.production.yml)
+          cleanup() {
+            "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
+            sudo rm -rf "$ci_dir"
+          }
+          trap cleanup EXIT
+          docker pull "$HFL_MYSQL_IMAGE"
+          mkdir "$HFL_MYSQL_TLS_DIR"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=HFL-Compose-CI-CA \
+            -keyout "$ci_dir/ca.key" -out "$HFL_MYSQL_TLS_DIR/ca.crt" 2>/dev/null
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=hfl-db \
+            -keyout "$HFL_MYSQL_TLS_DIR/server.key" -out "$ci_dir/server.csr" 2>/dev/null
+          printf 'subjectAltName=DNS:hfl-db\nextendedKeyUsage=serverAuth\n' > "$ci_dir/server.ext"
+          openssl x509 -req -in "$ci_dir/server.csr" -CA "$HFL_MYSQL_TLS_DIR/ca.crt" -CAkey "$ci_dir/ca.key" \
+            -CAcreateserial -days 1 -extfile "$ci_dir/server.ext" -out "$HFL_MYSQL_TLS_DIR/server.crt" 2>/dev/null
+          chmod 755 "$HFL_MYSQL_TLS_DIR"
+          chmod 644 "$HFL_MYSQL_TLS_DIR/ca.crt" "$HFL_MYSQL_TLS_DIR/server.crt"
+          mysql_uid="$(docker run --rm --entrypoint id "$HFL_MYSQL_IMAGE" -u mysql)"
+          sudo chown "$mysql_uid" "$HFL_MYSQL_TLS_DIR/server.key"
+          sudo chmod 600 "$HFL_MYSQL_TLS_DIR/server.key"
+          rootpass="$(openssl rand -hex 32)"
+          dbpass="$(openssl rand -hex 32)"
+          key="base64:$(openssl rand -base64 32)"
+          printf 'MYSQL_ROOT_PASSWORD=%s\nMYSQL_DATABASE=hfl_compose_ci\nMYSQL_USER=hfl_ci\nMYSQL_PASSWORD=%s\n' "$rootpass" "$dbpass" > "$HFL_MYSQL_ENV_FILE"
+          printf 'APP_KEY=%s\nDB_DATABASE=hfl_compose_ci\nDB_USERNAME=hfl_ci\nDB_PASSWORD=%s\nLOG_CHANNEL=stderr\n' "$key" "$dbpass" > "$HFL_APP_ENV_FILE"
+          "${compose[@]}" config --quiet
+          "${compose[@]}" up -d --pull never
+          ready=false
+          for attempt in $(seq 1 60); do
+            if "${compose[@]}" exec -T hfl-php php -r '
+              require "/app/vendor/autoload.php";
+              $app = require "/app/bootstrap/app.php";
+              $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+              $db = Illuminate\Support\Facades\DB::connection();
+              if ($db->getDatabaseName() !== "hfl_compose_ci" || empty($db->selectOne("SHOW SESSION STATUS LIKE ".chr(39)."Ssl_cipher".chr(39))->Value)) exit(1);
+            ' >/dev/null 2>&1; then ready=true; break; fi
+            sleep 2
+          done
+          test "$ready" = true
+          "${compose[@]}" exec -T hfl-php php artisan migrate --force --no-interaction
+          "${compose[@]}" exec -T hfl-php php artisan hfl:readiness
+          "${compose[@]}" exec -T -u www-data hfl-php sh -c 'test -w /app/storage/app && touch /app/storage/app/compose-ci-probe && rm /app/storage/app/compose-ci-probe'
+          curl --fail --silent --show-error --retry 10 --retry-connrefused http://127.0.0.1:18080/login -o "$ci_dir/frontend.html"
+          grep -qi '<html' "$ci_dir/frontend.html"
+          status="$(curl -sS -o "$ci_dir/api.json" -w '%{http_code}' -H 'Accept: application/json' http://127.0.0.1:18080/api/v1/customer/me)"
+          test "$status" = 401
+          python3 -c 'import json,sys; assert "message" in json.load(open(sys.argv[1]))' "$ci_dir/api.json"
+          for path in /api/v1/telegram/webhook /api/partner/china/probe; do
+            test "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080$path")" = 404
+          done
+          for service in hfl-db hfl-php hfl-backend; do
+            cid="$("${compose[@]}" ps -q "$service")"
+            test -n "$cid"
+            test "$(docker inspect -f '{{len .HostConfig.PortBindings}}' "$cid")" = 0
+          done
+          echo 'Compose: production Laravel readiness, TLS, migrations, frontend and protected API passed.'
