@@ -32,6 +32,8 @@ jobs:
           grep -Eq 'Iteration #2: .*2026-01-16 19:00:00 UTC' <<< "$calendar"
           bash -n scripts/hfl-backup-scheduled.sh
           python3 tests/backup_scheduling_test.py -v
+      - name: Test encrypted R2 uploads with a mock store
+        run: python3 tests/backup_r2_test.py -v
       - name: Install encryption utility and pull matching MySQL clients
         run: |
           sudo apt-get update
