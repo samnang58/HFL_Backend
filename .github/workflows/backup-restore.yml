@@ -16,6 +16,22 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Validate systemd backup scheduling and synthetic failures
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C TZ=UTC
+          service=ops/systemd/hfl-mysql-backup.service
+          timer=ops/systemd/hfl-mysql-backup.timer
+          systemd-analyze --recursive-errors=no verify "$service" "$timer"
+          schedule="$(sed -n 's/^OnCalendar=//p' "$timer")"
+          test "$schedule" = '*-*-* 02:00:00 Asia/Phnom_Penh'
+          calendar="$(systemd-analyze --base-time='2026-01-15 00:00:00 UTC' --iterations=2 calendar "$schedule")"
+          printf '%s\n' "$calendar"
+          grep -Eq 'Next elapse: .*2026-01-15 19:00:00 UTC' <<< "$calendar"
+          grep -Eq 'Iteration #2: .*2026-01-16 19:00:00 UTC' <<< "$calendar"
+          bash -n scripts/hfl-backup-scheduled.sh
+          python3 tests/backup_scheduling_test.py -v
       - name: Install encryption utility and pull matching MySQL clients
         run: |
           sudo apt-get update

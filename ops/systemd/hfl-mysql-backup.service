@@ -1,0 +1,22 @@
+[Unit]
+Description=Create an encrypted HFL MySQL backup
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=4h
+DynamicUser=yes
+StateDirectory=hfl-mysql-backup
+StateDirectoryMode=0700
+UMask=0077
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+EnvironmentFile=/etc/hfl-mysql-backup/backup.env
+LoadCredential=mysql.cnf:/etc/hfl-mysql-backup/mysql.cnf
+LoadCredential=mysql-ca.crt:/etc/hfl-mysql-backup/mysql-ca.crt
+UnsetEnvironment=HFL_RESTORE_IDENTITY
+ExecStart=/bin/bash /usr/local/lib/hfl-mysql-backup/hfl-backup-scheduled.sh
+StandardOutput=journal
+StandardError=journal

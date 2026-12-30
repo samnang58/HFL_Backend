@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily encrypted HFL MySQL backup at 02:00 Asia/Phnom_Penh
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 Asia/Phnom_Penh
+AccuracySec=1s
+Persistent=false
+Unit=hfl-mysql-backup.service
+
+[Install]
+WantedBy=timers.target
