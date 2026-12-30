@@ -242,3 +242,97 @@ jobs:
             test "$(docker inspect -f '{{len .HostConfig.PortBindings}}' "$cid")" = 0
           done
           echo 'Compose: production Laravel readiness, TLS, migrations, frontend and protected API passed.'
+
+          # The default candidate must not start consumers or scheduler.
+          compose+=(--profile telegram-worker --profile china-waybills --profile scheduler)
+          for service in hfl-telegram-worker hfl-waybill-worker hfl-scheduler; do
+            test -z "$("${compose[@]}" ps -aq "$service")"
+          done
+          "${compose[@]}" config --quiet
+          "${compose[@]}" exec -T hfl-php php artisan hfl:queue-preflight
+          # Synthetic jobs reference nonexistent records; no provider call is possible.
+          "${compose[@]}" exec -T hfl-php php <<'PHP'
+          <?php
+          require '/app/vendor/autoload.php';
+          $app = require '/app/bootstrap/app.php';
+          $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+          $db = Illuminate\Support\Facades\DB::connection();
+          if ($db->getDatabaseName() !== 'hfl_compose_ci') {
+              throw new RuntimeException('Refusing to seed jobs outside CI database');
+          }
+          if ($db->table('jobs')->exists() || $db->table('failed_jobs')->exists()) {
+              throw new RuntimeException('Expected fresh queue tables');
+          }
+          if (App\Models\Package::find(999999999) ||
+              App\Models\ChinaWayBillRun::find('00000000-0000-4000-8000-000000000001')) {
+              throw new RuntimeException('Synthetic records must not exist');
+          }
+          if (count($app->make(Illuminate\Console\Scheduling\Schedule::class)->events()) !== 0) {
+              throw new RuntimeException('Integration schedule must be empty in candidate');
+          }
+          Illuminate\Support\Facades\Queue::connection('database')->pushOn(
+              'telegram-notifications', new App\Jobs\TelegramPackageStatusNotificationJob(999999999, null, 'compose-ci-noop')
+          );
+          Illuminate\Support\Facades\Queue::connection('china-waybills')->pushOn(
+              'china-waybills', new App\Jobs\ChinaWayBillSyncJob('00000000-0000-4000-8000-000000000001')
+          );
+          foreach (['default', 'china-customers'] as $queue) {
+              $db->table('jobs')->insert([
+                  'queue' => $queue, 'payload' => '{}', 'attempts' => 0,
+                  'reserved_at' => null, 'available_at' => time(), 'created_at' => time(),
+              ]);
+          }
+          if ($db->table('jobs')->count() !== 4) {
+              throw new RuntimeException('Expected four CI queue probes');
+          }
+          PHP
+          "${compose[@]}" up -d --pull never hfl-telegram-worker hfl-waybill-worker hfl-scheduler
+          drained=false
+          for attempt in $(seq 1 30); do
+            if "${compose[@]}" exec -T hfl-php php -r '
+              require "/app/vendor/autoload.php";
+              $app = require "/app/bootstrap/app.php";
+              $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+              $db = Illuminate\Support\Facades\DB::connection();
+              exit($db->getDatabaseName() === "hfl_compose_ci" &&
+                  !$db->table("jobs")->whereIn("queue", ["telegram-notifications", "china-waybills"])->exists() ? 0 : 1);
+            '; then drained=true; break; fi
+            sleep 2
+          done
+          test "$drained" = true
+          # Observe an actual scheduler tick, not merely a running shell.
+          scheduler_ticked=false
+          for attempt in $(seq 1 45); do
+            if "${compose[@]}" logs --no-color hfl-scheduler | grep -F 'No scheduled commands are ready to run.' >/dev/null; then
+              scheduler_ticked=true; break
+            fi
+            sleep 2
+          done
+          test "$scheduler_ticked" = true
+          for service in hfl-telegram-worker hfl-waybill-worker hfl-scheduler; do
+            cid="$("${compose[@]}" ps -q "$service")"
+            test -n "$cid"
+            test "$(docker inspect -f '{{.State.Running}}' "$cid")" = true
+            test "$(docker inspect -f '{{.RestartCount}}' "$cid")" = 0
+            test "$(docker inspect -f '{{.Config.User}}' "$cid")" = www-data
+            test "$(docker inspect -f '{{len .HostConfig.PortBindings}}' "$cid")" = 0
+            test "$(docker inspect -f '{{len .NetworkSettings.Networks}}' "$cid")" = 1
+            test "$(docker inspect -f '{{range $name, $network := .NetworkSettings.Networks}}{{$name}}{{end}}' "$cid")" = hfl-compose-ci_data
+            "${compose[@]}" exec -T "$service" sh -ec 'test -w /app/storage/app && test -r /run/hfl/ca.crt'
+          done
+          test "$(docker network inspect -f '{{.Internal}}' hfl-compose-ci_data)" = true
+          "${compose[@]}" exec -T hfl-php php <<'PHP'
+          <?php
+          require '/app/vendor/autoload.php';
+          $app = require '/app/bootstrap/app.php';
+          $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+          $db = Illuminate\Support\Facades\DB::connection();
+          $jobs = $db->table('jobs')->orderBy('queue')->get();
+          if ($db->getDatabaseName() !== 'hfl_compose_ci' ||
+              $db->table('failed_jobs')->exists() ||
+              $jobs->pluck('queue')->all() !== ['china-customers', 'default'] ||
+              $jobs->contains(fn ($job) => (int) $job->attempts !== 0 || $job->reserved_at !== null)) {
+              throw new RuntimeException('Worker isolation or job processing failed');
+          }
+          echo "Background CI: targeted jobs consumed, other queues untouched, no failed jobs, scheduler tick verified.\n";
+          PHP
