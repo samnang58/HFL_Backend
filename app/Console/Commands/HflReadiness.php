@@ -6,10 +6,28 @@ use Illuminate\Support\Facades\{DB,Schema};
 
 final class HflReadiness extends Command
 {
-    protected $signature='hfl:readiness {--china}';
+    protected $signature='hfl:readiness {--china} {--database-only : Check only the MySQL session}';
     protected $description='Check deployed runtime without writing business records or calling the partner';
+
+    private function databaseReady(): bool
+    {
+        return DB::connection()->getDriverName()==='mysql'
+            && (int)DB::scalar('SELECT @@FOREIGN_KEY_CHECKS')===1
+            && !empty((DB::selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'"))->Value);
+    }
+
     public function handle(): int
     {
+        if ($this->option('database-only')) {
+            try {
+                $ready = $this->databaseReady();
+            } catch (\Throwable) {
+                $ready = false;
+            }
+            $this->line($ready ? 'PASS database' : 'CHECK database');
+            return $ready ? self::SUCCESS : self::FAILURE;
+        }
+
         $checks=[
             'YangCheng draft off'=>config('hfl_yangcheng.integrity_audit')===false && config('hfl_yangcheng.monitor')===false && config('hfl_yangcheng.receive')===false && config('hfl_yangcheng.customer_review')===false && config('hfl_yangcheng.logistics_review')===false && config('hfl_yangcheng.query_review')===false
                 && config('hfl_yangcheng.photo_worker')===false && config('hfl_yangcheng.photo_review')===false && config('hfl_yangcheng.photo_hosts')==='' && config('hfl_yangcheng.inbound_token')==='',
@@ -23,9 +41,7 @@ final class HflReadiness extends Command
         foreach (['pdo_mysql','openssl','intl','bcmath','gd','curl'] as $ext) $checks[$ext]=extension_loaded($ext);
         $checks['GD JPEG']=function_exists('imagejpeg') && (gd_info()['JPEG Support']??false);
         try {
-            $checks['database']=DB::connection()->getDriverName()==='mysql'
-                && (int)DB::scalar('SELECT @@FOREIGN_KEY_CHECKS')===1
-                && !empty((DB::selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'"))->Value);
+            $checks['database']=$this->databaseReady();
             $checks['schema']=Schema::hasTable('hfl_waybill_links') && Schema::hasColumn('packages','notification_revision')
                 && Schema::hasColumn('customer_sync_logs','delivery_key') && Schema::hasColumn('hfl_china_inbox','media_checked_at');
             $checks['YangCheng inbox']=Schema::hasTable('hfl_yangcheng_inbox') && Schema::hasTable('hfl_yangcheng_event_refs')
