@@ -1,0 +1,296 @@
+import gzip
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BACKEND = "a" * 40
+FRONTEND = "b" * 40
+
+
+def digest(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+class ReleaseHandoffTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.bundle = self.root / "release"
+        self.bundle.mkdir()
+        compose = self.bundle / "compose.production.yml"
+        compose.write_bytes((ROOT / compose.name).read_bytes())
+        self.mysql = "mysql@sha256:" + "1" * 64
+        self.refs = {
+            "hfl-db": self.mysql, "hfl-php": f"hfl-php:{BACKEND}",
+            "hfl-backend": f"hfl-api:{BACKEND}", "hfl-frontend": f"hfl-frontend:{FRONTEND}",
+        }
+        profiles = {
+            "hfl-telegram-worker": "telegram-worker", "hfl-waybill-worker": "china-waybills",
+            "hfl-scheduler": "scheduler",
+        }
+        self.refs.update(dict.fromkeys(profiles, self.refs["hfl-php"]))
+        self.images = {}
+        self.payloads = {}
+        for service in ("hfl-db", "hfl-php", "hfl-backend", "hfl-frontend"):
+            layer = f"synthetic layer for {service}".encode()
+            self.payloads[service] = layer
+            config = json.dumps({
+                "os": "linux", "architecture": "amd64",
+                "config": {"Labels": {"org.opencontainers.image.revision":
+                                      FRONTEND if service == "hfl-frontend" else BACKEND}},
+                "rootfs": {"type": "layers", "diff_ids": [digest(layer)]},
+            }).encode()
+            self.images[service] = config
+        config = self.bundle / "compose-images.json"
+        config.write_text(json.dumps({"services": {
+            service: {"image": ref, "pull_policy": "never",
+                      "profiles": [profiles[service]] if service in profiles else []}
+            for service, ref in self.refs.items()
+        }}))
+        evidence = self.bundle / "image-evidence.tsv"
+        rows = []
+        for service, ref in self.refs.items():
+            image = digest(self.images["hfl-php" if service in profiles else service])
+            revision = {"hfl-db": "-", "hfl-frontend": FRONTEND}.get(service, BACKEND)
+            rows.append("\t".join((service, ref, image, image, "linux/amd64", revision)))
+        evidence.write_text("\n".join(rows) + "\n")
+        self.manifest = self.bundle / "release-manifest.json"
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/hfl-release-manifest.py"), "create",
+             "--manifest", str(self.manifest), "--compose-file", str(compose),
+             "--compose-config", str(config), "--evidence", str(evidence),
+             "--backend-revision", BACKEND, "--frontend-revision", FRONTEND],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.write_archive()
+
+        self.app_env = self.root / "app.env"
+        self.mysql_env = self.root / "mysql.env"
+        self.app_env.write_text("APP_KEY=synthetic-key\nDB_DATABASE=synthetic\nDB_USERNAME=synthetic\n"
+                                "DB_PASSWORD=synthetic-private-value\n")
+        self.mysql_env.write_text("MYSQL_DATABASE=synthetic\nMYSQL_USER=synthetic\n"
+                                  "MYSQL_PASSWORD=synthetic-private-value\nMYSQL_ROOT_PASSWORD=synthetic-root\n")
+        self.app_env.chmod(0o600)
+        self.mysql_env.chmod(0o600)
+        tls = self.root / "tls"
+        tls.mkdir()
+        for name in ("ca.crt", "server.crt", "server.key"):
+            (tls / name).write_text("synthetic TLS file")
+            (tls / name).chmod(0o600)
+        self.target = self.root / "target.json"
+        self.plan = {
+            "platform": "linux/amd64",
+            "compose_environment": {
+                **json.loads(self.manifest.read_text())["compose"]["image_environment"],
+                "HFL_APP_URL": "https://hfl.example.invalid",
+                "HFL_APP_ENV_FILE": str(self.app_env), "HFL_MYSQL_ENV_FILE": str(self.mysql_env),
+                "HFL_MYSQL_TLS_DIR": str(tls),
+            },
+        }
+        self.target.write_text(json.dumps(self.plan))
+        self.backup = self.root / "hfl-Abc12345"
+        self.backup.mkdir()
+        self.report = self.backup / "verification-synthetic"
+        self.report.mkdir()
+        self.snapshot = self.backup / "snapshot.sql.gz.age"
+        payload = b"age-encryption.org/v1\nsynthetic encrypted data\n"
+        self.snapshot.write_bytes(payload)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        created = (now - timedelta(minutes=5)).timestamp()
+        os.utime(self.snapshot, (created, created))
+        checksum = hashlib.sha256(payload).hexdigest() + "  snapshot.sql.gz.age\n"
+        (self.backup / "artifact.sha256").write_text(checksum)
+        (self.backup / "schema.sha256").write_text("2" * 64 + "\n")
+        (self.report / "artifact.sha256").write_text(checksum)
+        self.status = self.report / "status"
+        self.status.write_text(now.strftime("VERIFIED %Y-%m-%dT%H:%M:%SZ\ncolumn_metadata=matched\n"))
+        self.backup_record = self.root / "backup-record.json"
+        self.record = {
+            "completed_at": (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "snapshot_sha256": hashlib.sha256(payload).hexdigest(),
+            "schema_sha256": "2" * 64,
+            "restore_status_sha256": hashlib.sha256(self.status.read_bytes()).hexdigest(),
+        }
+        self.write_backup_record()
+
+    def write_backup_record(self):
+        self.backup_record.write_text(json.dumps(self.record))
+        self.backup_record_sha256 = hashlib.sha256(self.backup_record.read_bytes()).hexdigest()
+
+    def write_archive(self, *, swap=None, tamper_layer=False, unsafe=False, oci=False, oci_swap=False):
+        with tarfile.open(self.bundle / "images.tar", "w") as archive:
+            def add(name, data):
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+
+            entries = []
+            oci_images = []
+            blobs = set()
+
+            def oci_blob(data):
+                checksum = digest(data)
+                name = "blobs/" + checksum.replace(":", "/")
+                if name not in blobs:
+                    add(name, data)
+                    blobs.add(name)
+                return {"digest": checksum, "size": len(data)}
+
+            for service, original in self.images.items():
+                config_name = f"{service}.json"
+                layer_name = f"{service}/layer.tar"
+                config = self.images[swap] if swap and service == "hfl-db" else original
+                layer = self.payloads[service]
+                if tamper_layer and service == "hfl-php":
+                    layer += b"tampered"
+                add(config_name, config)
+                compressed = gzip.compress(layer, mtime=0) if service == "hfl-php" else layer
+                add(layer_name, compressed)
+                tag = "mysql:8.4" if service == "hfl-db" else self.refs[service]
+                entries.append({
+                    "Config": config_name, "Layers": [layer_name], "RepoTags": [tag],
+                })
+                if oci:
+                    oci_config = config + b"\n" if oci_swap and service == "hfl-db" else config
+                    descriptor = oci_blob(json.dumps({
+                        "schemaVersion": 2, "config": oci_blob(oci_config),
+                        "layers": [oci_blob(compressed)],
+                    }).encode())
+                    descriptor["annotations"] = {"io.containerd.image.name": f"docker.io/library/{tag}"}
+                    oci_images.append(descriptor)
+            add("manifest.json", json.dumps(entries).encode())
+            if oci:
+                add("oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
+                add("index.json", json.dumps({"schemaVersion": 2, "manifests": oci_images}).encode())
+            if unsafe:
+                add("../outside", b"synthetic unsafe member")
+
+    def invoke(self, mode, *, checksum="", backend=BACKEND):
+        command = [sys.executable, str(ROOT / "scripts/hfl-release-handoff.py"), mode,
+                   "--bundle", str(self.bundle), "--backend-revision", backend, "--frontend-revision", FRONTEND]
+        if mode == "dry-run":
+            command += ["--handoff-sha256", checksum, "--target", str(self.target),
+                        "--backup-dir", str(self.backup), "--restore-report", str(self.report),
+                        "--backup-record", str(self.backup_record), "--backup-record-sha256", self.backup_record_sha256]
+        return subprocess.run(command, capture_output=True, text=True)
+
+    def seal(self):
+        result = self.invoke("seal")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def assert_rejected(self, mode, message, **kwargs):
+        result = self.invoke(mode, **kwargs)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(message, result.stderr)
+        self.assertNotIn("synthetic-private-value", result.stdout + result.stderr)
+
+    def test_full_handoff_validates_with_four_images_and_all_services(self):
+        self.write_archive(oci=True)
+        checksum = self.seal()
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns)
+                  for path in self.root.rglob("*") if path.is_file()}
+        result = self.invoke("dry-run", checksum=checksum)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("No services started", result.stdout)
+        self.assertEqual(before, {path: (path.read_bytes(), path.stat().st_mtime_ns)
+                                  for path in self.root.rglob("*") if path.is_file()})
+        receipt = json.loads((self.bundle / "handoff.json").read_text())
+        self.assertEqual(len(receipt["files"]), 5)
+        self.assertNotIn("synthetic-private-value", json.dumps(receipt))
+
+    def test_modified_payload_and_resealed_receipt_are_rejected(self):
+        checksum = self.seal()
+        compose = self.bundle / "compose.production.yml"
+        compose.write_bytes(compose.read_bytes() + b"\n# modified\n")
+        self.assert_rejected("dry-run", "handoff file checksums differ", checksum=checksum)
+        receipt = self.bundle / "handoff.json"
+        content = json.loads(receipt.read_text())
+        content["files"][compose.name] = hashlib.sha256(compose.read_bytes()).hexdigest()
+        receipt.write_text(json.dumps(content))
+        self.assert_rejected("dry-run", "handoff receipt checksum differs", checksum=checksum)
+
+    def test_image_swap_layer_tampering_and_unsafe_member_are_rejected(self):
+        for options, error in (
+            ({"swap": "hfl-frontend"}, "archived image ID differs"),
+            ({"tamper_layer": True}, "archived image layer differs"),
+            ({"unsafe": True}, "unsafe or duplicate entry"),
+            ({"oci": True, "oci_swap": True}, "OCI index points to an untested image"),
+        ):
+            with self.subTest(options=options):
+                self.write_archive(**options)
+                self.assert_rejected("seal", error)
+
+    def test_missing_handoff_file_or_wrong_revision_is_rejected(self):
+        self.assert_rejected("seal", "Compose image reference mismatch", backend="c" * 40)
+        (self.bundle / "app.env").write_text("APP_KEY=synthetic-private-value\n")
+        self.assert_rejected("seal", "missing or unexpected files")
+        (self.bundle / "app.env").unlink()
+        (self.bundle / "image-evidence.tsv").unlink()
+        self.assert_rejected("seal", "missing or unexpected files")
+
+    def test_requires_pinned_target_images_https_and_runtime_inputs(self):
+        checksum = self.seal()
+        env = self.plan["compose_environment"]
+        self.plan["platform"] = "linux/arm64"
+        self.target.write_text(json.dumps(self.plan))
+        self.assert_rejected("dry-run", "target platform differs", checksum=checksum)
+        self.plan["platform"] = "linux/amd64"
+        env["HFL_MYSQL_IMAGE"] = "mysql:8.4"
+        self.target.write_text(json.dumps(self.plan))
+        self.assert_rejected("dry-run", "target Compose image references differ", checksum=checksum)
+        env["HFL_MYSQL_IMAGE"] = self.mysql
+        env["HFL_APP_URL"] = "http://hfl.example.invalid"
+        self.target.write_text(json.dumps(self.plan))
+        self.assert_rejected("dry-run", "requires a plain HTTPS origin", checksum=checksum)
+        env["HFL_APP_URL"] = "https://hfl.example.invalid"
+        self.target.write_text(json.dumps(self.plan))
+        self.app_env.chmod(0o644)
+        self.assert_rejected("dry-run", "environment file must be owner-only", checksum=checksum)
+        self.app_env.chmod(0o600)
+        self.app_env.write_text("APP_KEY=synthetic\n")
+        self.assert_rejected("dry-run", "missing required entries", checksum=checksum)
+
+    def test_requires_fresh_checksum_bound_verified_backup(self):
+        checksum = self.seal()
+        report = self.report / "artifact.sha256"
+        original = report.read_text()
+        report.write_text("0" * 64 + "  snapshot.sql.gz.age\n")
+        self.assert_rejected("dry-run", "restore report refers to a different backup", checksum=checksum)
+        report.write_text(original)
+        status = self.status.read_text()
+        self.status.write_text(status.replace("matched", "unavailable-historical"))
+        self.assert_rejected("dry-run", "restore status differs from the trusted backup record", checksum=checksum)
+        original_status_sha256 = self.record["restore_status_sha256"]
+        self.record["restore_status_sha256"] = hashlib.sha256(self.status.read_bytes()).hexdigest()
+        self.write_backup_record()
+        self.assert_rejected("dry-run", "successful isolated restore report", checksum=checksum)
+        self.status.write_text(status)
+        self.record["restore_status_sha256"] = original_status_sha256
+        self.write_backup_record()
+        original_payload = self.snapshot.read_bytes()
+        original_time = self.snapshot.stat()
+        self.snapshot.write_bytes(original_payload + b"tampered")
+        os.utime(self.snapshot, ns=(original_time.st_atime_ns, original_time.st_mtime_ns))
+        self.assert_rejected("dry-run", "encrypted backup checksum differs", checksum=checksum)
+        self.snapshot.write_bytes(original_payload)
+        self.record["completed_at"] = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.backup_record.write_text(json.dumps(self.record))
+        self.assert_rejected("dry-run", "backup record checksum differs", checksum=checksum)
+        self.write_backup_record()
+        self.assert_rejected("dry-run", "backup is stale", checksum=checksum)
+
+
+if __name__ == "__main__":
+    unittest.main()
