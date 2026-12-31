@@ -34,7 +34,7 @@ class ReleaseManifestTest(unittest.TestCase):
             if profile:
                 self.services[service]["profiles"] = [profile]
             revision = {"hfl-db": "-", "hfl-frontend": FRONTEND}.get(service, BACKEND)
-            self.evidence[service] = [reference, image_id, image_id, "linux/amd64", revision]
+            self.evidence[service] = [reference, image_id, image_id, "linux/amd64", revision, "-"]
 
         add("hfl-db", "mysql@" + digest("1"), digest("2"))
         add("hfl-php", f"hfl-php:{BACKEND}", digest("3"))
@@ -112,10 +112,10 @@ class ReleaseManifestTest(unittest.TestCase):
     def test_correct_tags_cannot_mask_missing_or_wrong_build_revisions(self):
         for service, revision in (("hfl-backend", ""), ("hfl-frontend", BACKEND)):
             with self.subTest(service=service):
-                original = self.evidence[service][-1]
-                self.evidence[service][-1] = revision
+                original = self.evidence[service][4]
+                self.evidence[service][4] = revision
                 self.assert_rejected("create", f"tested image source revision mismatch for {service}")
-                self.evidence[service][-1] = original
+                self.evidence[service][4] = original
 
     def test_inspect_json_accepts_missing_mysql_labels_and_requires_hfl_labels(self):
         release = runpy.run_path(str(ROOT / "scripts/hfl-release-manifest.py"))
@@ -138,13 +138,36 @@ class ReleaseManifestTest(unittest.TestCase):
         row = release["image_evidence_row"]("hfl-php", f"hfl-php:{BACKEND}", digest("3"), image)
         self.assertEqual(row.split("\t"), ["hfl-php", *self.evidence["hfl-php"]])
 
+    def test_containerd_evidence_pins_platform_manifest_separately_from_index(self):
+        release = runpy.run_path(str(ROOT / "scripts/hfl-release-manifest.py"))
+        original = {
+            "Id": digest("2"), "Os": "linux", "Architecture": "amd64",
+            "Descriptor": {"digest": digest("2"), "mediaType": "application/vnd.oci.image.index.v1+json"},
+        }
+        selected = {
+            **original, "Id": digest("6"),
+            "Descriptor": {"digest": digest("6"), "mediaType": "application/vnd.docker.distribution.manifest.v2+json"},
+        }
+        reference = self.services["hfl-db"]["image"]
+        for invalid in ([original], [{**selected, "Architecture": "arm64"}]):
+            with self.assertRaisesRegex(release["ReleaseError"], "invalid tested platform manifest"):
+                release["image_evidence_row"]("hfl-db", reference, digest("2"), [original], invalid)
+        row = release["image_evidence_row"]("hfl-db", reference, digest("2"), [original], [selected])
+        self.evidence["hfl-db"] = row.split("\t")[1:]
+        result = self.invoke("create")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        image = json.loads(self.manifest.read_bytes())["services"]["hfl-db"]
+        self.assertEqual(image["image_id"], digest("2"))
+        self.assertEqual(image["platform_manifest_digest"], digest("6"))
+        self.assertEqual(image["registry_digest"], digest("1"))
+
     def test_does_not_copy_environment_or_echo_rejected_metadata(self):
         marker = "synthetic-private-value"
         self.services["hfl-frontend"]["environment"] = {"PRIVATE_SETTING": marker}
         result = self.invoke("create")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(marker, self.manifest.read_text())
-        self.evidence["hfl-frontend"][-1] = marker
+        self.evidence["hfl-frontend"][4] = marker
         result = self.invoke("verify")
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("tested image source revision mismatch", result.stderr)

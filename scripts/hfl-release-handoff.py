@@ -110,6 +110,8 @@ def layer_digest(archive, members, cache, name):
 
 def verify_oci_index(archive, members, images, layer_hashes):
     if "index.json" not in members and "oci-layout" not in members:
+        require(all(platform_digest is None for _, _, platform_digest in images.values()),
+                "archive is missing the tested OCI platform manifests")
         return
     require(archive_json(archive, members, "oci-layout") == {"imageLayoutVersion": "1.0.0"},
             "invalid OCI image layout")
@@ -149,7 +151,9 @@ def verify_oci_index(archive, members, images, layer_hashes):
             config = blob(record.get("config"))
             image_id = "sha256:" + config.rsplit("/", 1)[1]
             require(image_id in images, "OCI index points to an untested image")
-            tag, diff_ids = images[image_id]
+            tag, diff_ids, platform_digest = images[image_id]
+            require(platform_digest is None or descriptor["digest"] == platform_digest,
+                    "OCI platform manifest differs from the tested manifest")
             require(all(ref in (tag, f"docker.io/library/{tag}", tag.rsplit(":", 1)[1]) for ref in refs),
                     "OCI tag differs from the tested archive tag")
             oci_layers = record.get("layers")
@@ -168,7 +172,7 @@ def check_images(path, manifest):
     # Docker saves the upstream image under its local tag. The manifest keeps its tested
     # repository digest and binds this tag to the same image ID.
     expected = {
-        ("mysql:8.4" if service == "hfl-db" else image["reference"]): image["image_id"]
+        ("mysql:8.4" if service == "hfl-db" else image["reference"]): image
         for service, image in manifest["services"].items()
     }
     with tarfile.open(path, mode="r:") as archive:
@@ -203,8 +207,11 @@ def check_images(path, manifest):
             seen.add(tag)
             config_name = entry.get("Config")
             require(isinstance(config_name, str), "missing archived image configuration")
-            image_id = "sha256:" + archive_hash(archive, members, config_name)
-            require(image_id == expected[tag], "archived image ID differs from the tested image ID")
+            config_digest = "sha256:" + archive_hash(archive, members, config_name)
+            platform_digest = expected[tag]["platform_manifest_digest"]
+            require(platform_digest is not None or config_digest == expected[tag]["image_id"],
+                    "archived configuration digest differs from the tested image ID")
+            require(config_digest not in images, "archive reuses an image configuration across components")
 
             # Docker's image ID commits to the ordered uncompressed layer digests.
             config = archive_json(archive, members, config_name)
@@ -217,7 +224,7 @@ def check_images(path, manifest):
                 require(isinstance(name, str), "invalid archived layer reference")
                 require(layer_digest(archive, members, layer_hashes, name) == diff_id,
                         "archived image layer differs from the tested layer")
-            images[image_id] = (tag, diff_ids)
+            images[config_digest] = (tag, diff_ids, platform_digest)
         verify_oci_index(archive, members, images, layer_hashes)
 
 

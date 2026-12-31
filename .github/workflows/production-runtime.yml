@@ -396,20 +396,29 @@ jobs:
               "profiles": service.get("profiles", [])
           } for name, service in services.items()}}, sys.stdout)
           ' > "$ci_dir/compose-images.json"
+          platform="$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')"
           while IFS= read -r service; do
             cid="$("${compose[@]}" ps -q "$service")"
             container_info="$(docker inspect --type container -f '{{.Config.Image}} {{.Image}}' "$cid")"
             read -r reference running_id <<< "$container_info"
             docker image inspect "$reference" | python3 -c '
-          import json, runpy, sys
+          import json, runpy, subprocess, sys
           release = runpy.run_path("scripts/hfl-release-manifest.py")
+          service, reference, running_id, platform = sys.argv[1:]
           try:
-              print(release["image_evidence_row"](*sys.argv[1:], json.load(sys.stdin)))
+              inspection = json.load(sys.stdin)
+              selected = None
+              if release["inspected_image"](inspection).get("Descriptor") is not None:
+                  selected = json.loads(subprocess.check_output(
+                      ["docker", "image", "inspect", "--platform", platform, running_id],
+                      stderr=subprocess.PIPE,
+                  ))
+              print(release["image_evidence_row"](service, reference, running_id, inspection, selected))
           except release["ReleaseError"] as error:
               raise SystemExit(f"Release manifest: {error}") from None
-          except ValueError:
+          except (ValueError, subprocess.CalledProcessError):
               raise SystemExit("Release manifest: invalid Docker image metadata") from None
-          ' "$service" "$reference" "$running_id"
+          ' "$service" "$reference" "$running_id" "$platform"
           done < <("${compose[@]}" config --services) > "$ci_dir/image-evidence.tsv"
           manifest_args=(
             --manifest "$ci_dir/release-manifest.json"

@@ -10,7 +10,7 @@ Production Runtime CI prepares the handoff after the isolated Compose smoke test
 | `image-evidence.tsv` | Image IDs, references and revision labels captured from the tested containers. |
 | `images.tar` | A Docker image archive for the exact PHP, Nginx, frontend and MySQL image IDs. Workers and scheduler share PHP. |
 
-The archive uses the local `mysql:8.4` tag. The manifest preserves the upstream MySQL repository digest used by the smoke test. The archive check compares the local tag's image ID with that tested ID and checks the archived configuration and every layer. If the archive includes an OCI index, its image IDs, tags and layers must agree with the tested images too. Image export, manifest files and the receipt stay in the CI runner's temporary directory.
+The archive uses the local `mysql:8.4` tag. The release manifest preserves the upstream MySQL repository digest used by the smoke test. The archive verifier matches each classic configuration digest to the tested Docker ID. For containerd images it matches the archive's platform manifest to the digest inspected from the tested image before export, then verifies that manifest's configuration and layer content. The archive's Docker and OCI records must agree on image content and tags. Image export, manifest files and the receipt stay in the CI runner's temporary directory.
 
 To seal a reviewed local handoff, use the tested revisions from CI. The command verifies the inputs, creates `handoff.json` with the payload checksums and prints the receipt's SHA-256. Record that digest and the tested revisions through a trusted review channel independent of the handoff. A checksum supplied by the bundle sender alongside the payload cannot authorize it.
 

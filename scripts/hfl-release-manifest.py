@@ -18,6 +18,14 @@ PROFILES = {
 }
 APP_SERVICES = ("hfl-php", "hfl-telegram-worker", "hfl-waybill-worker", "hfl-scheduler")
 DIGEST = r"sha256:[0-9a-f]{64}"
+MANIFEST_TYPES = {
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+}
+INDEX_TYPES = {
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+}
 
 
 class ReleaseError(ValueError):
@@ -40,16 +48,37 @@ def load_json(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
 
 
-def image_evidence_row(service, reference, running_image_id, inspection):
-    require(service in PROFILES, "unexpected evidence service")
+def inspected_image(inspection):
     require(isinstance(inspection, list) and len(inspection) == 1 and isinstance(inspection[0], dict),
             "expected one inspected image")
-    image = inspection[0]
+    return inspection[0]
+
+
+def image_evidence_row(service, reference, running_image_id, inspection, selected_inspection=None):
+    require(service in PROFILES, "unexpected evidence service")
+    image = inspected_image(inspection)
     image_id = image.get("Id")
     require(isinstance(image_id, str) and re.fullmatch(DIGEST, image_id) and image_id == running_image_id,
             f"tested container and local image differ for {service}")
     platform = f'{image.get("Os")}/{image.get("Architecture")}'
     require(re.fullmatch(r"linux/[a-z0-9]+", platform), f"invalid platform for {service}")
+    selected_digest = "-"
+    if image.get("Descriptor") is not None:
+        target = image["Descriptor"]
+        require(isinstance(target, dict) and target.get("digest") == image_id
+                and isinstance(target.get("mediaType"), str)
+                and target.get("mediaType") in MANIFEST_TYPES | INDEX_TYPES,
+                f"invalid local image target for {service}")
+        image = inspected_image(selected_inspection)
+        selected = image.get("Descriptor")
+        selected_digest = image.get("Id")
+        require(isinstance(selected_digest, str) and re.fullmatch(DIGEST, selected_digest)
+                and isinstance(selected, dict) and selected.get("digest") == selected_digest
+                and isinstance(selected.get("mediaType"), str)
+                and selected.get("mediaType") in MANIFEST_TYPES
+                and (target["mediaType"] in INDEX_TYPES or selected_digest == image_id)
+                and f'{image.get("Os")}/{image.get("Architecture")}' == platform,
+                f"invalid tested platform manifest for {service}")
     revision = "-"
     if service != "hfl-db":
         config = image.get("Config")
@@ -57,22 +86,24 @@ def image_evidence_row(service, reference, running_image_id, inspection):
         revision = labels.get("org.opencontainers.image.revision") if isinstance(labels, dict) else None
         require(isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision),
                 f"missing or invalid build revision label for {service}")
-    return "\t".join((service, reference, running_image_id, image_id, platform, revision))
+    return "\t".join((service, reference, running_image_id, image_id, platform, revision, selected_digest))
 
 
 def read_evidence(path):
-    """Read service, container reference and ID, local image ID, platform, and build revision."""
+    """Read image identity, build revision, and selected platform manifest digest."""
     evidence = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         fields = line.split("\t")
-        require(len(fields) == 6, "invalid image evidence row")
-        service, reference, running_image_id, image_id, platform, revision = fields
+        require(len(fields) == 7, "invalid image evidence row")
+        service, reference, running_image_id, image_id, platform, revision, platform_digest = fields
         require(service in PROFILES and service not in evidence, "unexpected or duplicate evidence service")
         require(re.fullmatch(DIGEST, running_image_id) and re.fullmatch(DIGEST, image_id),
                 f"invalid image ID for {service}")
         require(running_image_id == image_id, f"tested container and local image differ for {service}")
         require(re.fullmatch(r"linux/[a-z0-9]+", platform), f"invalid platform for {service}")
-        evidence[service] = (reference, image_id, platform, revision)
+        require(platform_digest == "-" or re.fullmatch(DIGEST, platform_digest),
+                f"invalid platform manifest digest for {service}")
+        evidence[service] = (reference, image_id, platform, revision, platform_digest)
     require(evidence.keys() == PROFILES.keys(), "image evidence must cover every Compose service")
     return evidence
 
@@ -110,7 +141,7 @@ def build_manifest(backend, frontend, compose_file, compose_config, evidence):
                 f"Compose image reference mismatch for {service}")
         require(config.get("pull_policy") == "never" and config.get("profiles", []) == PROFILES[service],
                 f"Compose pull policy or profiles differ for {service}")
-        tested_reference, image_id, tested_platform, build_revision = evidence[service]
+        tested_reference, image_id, tested_platform, build_revision, platform_digest = evidence[service]
         require(tested_reference == reference, f"tested image reference mismatch for {service}")
         require(tested_platform == platform, f"tested image platform mismatch for {service}")
         expected_revision = {"hfl-db": "-", "hfl-frontend": frontend}.get(service, backend)
@@ -118,6 +149,7 @@ def build_manifest(backend, frontend, compose_file, compose_config, evidence):
         images[service] = {
             "reference": reference,
             "image_id": image_id,
+            "platform_manifest_digest": None if platform_digest == "-" else platform_digest,
             "source_revision": None if service == "hfl-db" else build_revision,
             "registry_digest": mysql.rsplit("@", 1)[1] if service == "hfl-db" else None,
         }
@@ -128,7 +160,7 @@ def build_manifest(backend, frontend, compose_file, compose_config, evidence):
             "distinct release components must have distinct image IDs")
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "revisions": {"backend": backend, "frontend": frontend},
         "platform": platform,
         "compose": {

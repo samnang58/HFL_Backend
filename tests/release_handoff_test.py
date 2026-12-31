@@ -20,6 +20,19 @@ def digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def descriptor(data, media_type):
+    return {"digest": digest(data), "size": len(data), "mediaType": media_type}
+
+
+def platform_manifest(config, compressed_layer):
+    return json.dumps({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": descriptor(config, "application/vnd.oci.image.config.v1+json"),
+        "layers": [descriptor(compressed_layer, "application/vnd.oci.image.layer.v1.tar+gzip")],
+    }).encode()
+
+
 class ReleaseHandoffTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -57,22 +70,8 @@ class ReleaseHandoffTest(unittest.TestCase):
                       "profiles": [profiles[service]] if service in profiles else []}
             for service, ref in self.refs.items()
         }}))
-        evidence = self.bundle / "image-evidence.tsv"
-        rows = []
-        for service, ref in self.refs.items():
-            image = digest(self.images["hfl-php" if service in profiles else service])
-            revision = {"hfl-db": "-", "hfl-frontend": FRONTEND}.get(service, BACKEND)
-            rows.append("\t".join((service, ref, image, image, "linux/amd64", revision)))
-        evidence.write_text("\n".join(rows) + "\n")
         self.manifest = self.bundle / "release-manifest.json"
-        result = subprocess.run(
-            [sys.executable, str(ROOT / "scripts/hfl-release-manifest.py"), "create",
-             "--manifest", str(self.manifest), "--compose-file", str(compose),
-             "--compose-config", str(config), "--evidence", str(evidence),
-             "--backend-revision", BACKEND, "--frontend-revision", FRONTEND],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.write_manifest()
         self.write_archive()
 
         self.app_env = self.root / "app.env"
@@ -128,7 +127,33 @@ class ReleaseHandoffTest(unittest.TestCase):
         self.backup_record.write_text(json.dumps(self.record))
         self.backup_record_sha256 = hashlib.sha256(self.backup_record.read_bytes()).hexdigest()
 
-    def write_archive(self, *, swap=None, tamper_layer=False, unsafe=False, oci=False, oci_swap=False):
+    def write_manifest(self, *, containerd=False):
+        evidence = self.bundle / "image-evidence.tsv"
+        rows = []
+        for service, ref in self.refs.items():
+            component = service if service in self.images else "hfl-php"
+            config = self.images[component]
+            image_id, platform_digest = digest(config), "-"
+            if containerd:
+                layer = gzip.compress(self.payloads[component], mtime=0)
+                platform_digest = digest(platform_manifest(config, layer))
+                # MySQL was selected from a multi-platform index. The archive contains its platform manifest.
+                image_id = self.mysql.split("@")[1] if component == "hfl-db" else platform_digest
+            revision = {"hfl-db": "-", "hfl-frontend": FRONTEND}.get(service, BACKEND)
+            rows.append("\t".join((service, ref, image_id, image_id, "linux/amd64", revision, platform_digest)))
+        evidence.write_text("\n".join(rows) + "\n")
+        self.manifest.unlink(missing_ok=True)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/hfl-release-manifest.py"), "create",
+             "--manifest", str(self.manifest), "--compose-file", str(self.bundle / "compose.production.yml"),
+             "--compose-config", str(self.bundle / "compose-images.json"), "--evidence", str(evidence),
+             "--backend-revision", BACKEND, "--frontend-revision", FRONTEND],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def write_archive(self, *, swap=None, tamper_layer=False, unsafe=False, oci=False, oci_swap=False,
+                      tamper_config=False):
         with tarfile.open(self.bundle / "images.tar", "w") as archive:
             def add(name, data):
                 member = tarfile.TarInfo(name)
@@ -139,36 +164,40 @@ class ReleaseHandoffTest(unittest.TestCase):
             oci_images = []
             blobs = set()
 
-            def oci_blob(data):
+            def add_blob(data):
                 checksum = digest(data)
                 name = "blobs/" + checksum.replace(":", "/")
                 if name not in blobs:
                     add(name, data)
                     blobs.add(name)
-                return {"digest": checksum, "size": len(data)}
+                return name
 
             for service, original in self.images.items():
-                config_name = f"{service}.json"
-                layer_name = f"{service}/layer.tar"
                 config = self.images[swap] if swap and service == "hfl-db" else original
+                if tamper_config and service == "hfl-db":
+                    config += b"\n"
                 layer = self.payloads[service]
                 if tamper_layer and service == "hfl-php":
                     layer += b"tampered"
-                add(config_name, config)
-                compressed = gzip.compress(layer, mtime=0) if service == "hfl-php" else layer
-                add(layer_name, compressed)
                 tag = "mysql:8.4" if service == "hfl-db" else self.refs[service]
+                if oci:
+                    compressed = gzip.compress(layer, mtime=0)
+                    config_name, layer_name = add_blob(config), add_blob(compressed)
+                    oci_config = config + b"\n" if oci_swap and service == "hfl-db" else config
+                    add_blob(oci_config)
+                    manifest = platform_manifest(oci_config, compressed)
+                    add_blob(manifest)
+                    oci_images.append({
+                        **descriptor(manifest, "application/vnd.oci.image.manifest.v1+json"),
+                        "annotations": {"io.containerd.image.name": f"docker.io/library/{tag}"},
+                    })
+                else:
+                    config_name, layer_name = f"{service}.json", f"{service}/layer.tar"
+                    add(config_name, config)
+                    add(layer_name, layer)
                 entries.append({
                     "Config": config_name, "Layers": [layer_name], "RepoTags": [tag],
                 })
-                if oci:
-                    oci_config = config + b"\n" if oci_swap and service == "hfl-db" else config
-                    descriptor = oci_blob(json.dumps({
-                        "schemaVersion": 2, "config": oci_blob(oci_config),
-                        "layers": [oci_blob(compressed)],
-                    }).encode())
-                    descriptor["annotations"] = {"io.containerd.image.name": f"docker.io/library/{tag}"}
-                    oci_images.append(descriptor)
             add("manifest.json", json.dumps(entries).encode())
             if oci:
                 add("oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
@@ -210,6 +239,22 @@ class ReleaseHandoffTest(unittest.TestCase):
         self.assertEqual(len(receipt["files"]), 5)
         self.assertNotIn("synthetic-private-value", json.dumps(receipt))
 
+    def test_containerd_export_matches_independently_captured_platform_manifests(self):
+        self.write_manifest(containerd=True)
+        self.write_archive(oci=True)
+        checksum = self.seal()
+        result = self.invoke("dry-run", checksum=checksum)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_containerd_export_cannot_replace_configuration_or_drop_oci_manifest(self):
+        self.write_manifest(containerd=True)
+        self.write_archive(oci=True, tamper_config=True)
+        self.assert_rejected("seal", "OCI platform manifest differs from the tested manifest")
+        self.write_archive(oci=True, tamper_layer=True)
+        self.assert_rejected("seal", "archived image layer differs from the tested layer")
+        self.write_archive()
+        self.assert_rejected("seal", "archive is missing the tested OCI platform manifests")
+
     def test_modified_payload_and_resealed_receipt_are_rejected(self):
         checksum = self.seal()
         compose = self.bundle / "compose.production.yml"
@@ -223,7 +268,7 @@ class ReleaseHandoffTest(unittest.TestCase):
 
     def test_image_swap_layer_tampering_and_unsafe_member_are_rejected(self):
         for options, error in (
-            ({"swap": "hfl-frontend"}, "archived image ID differs"),
+            ({"swap": "hfl-frontend"}, "archived configuration digest differs"),
             ({"tamper_layer": True}, "archived image layer differs"),
             ({"unsafe": True}, "unsafe or duplicate entry"),
             ({"oci": True, "oci_swap": True}, "OCI index points to an untested image"),
