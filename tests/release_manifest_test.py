@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -115,6 +116,27 @@ class ReleaseManifestTest(unittest.TestCase):
                 self.evidence[service][-1] = revision
                 self.assert_rejected("create", f"tested image source revision mismatch for {service}")
                 self.evidence[service][-1] = original
+
+    def test_inspect_json_accepts_missing_mysql_labels_and_requires_hfl_labels(self):
+        release = runpy.run_path(str(ROOT / "scripts/hfl-release-manifest.py"))
+        for config in ({}, {"Labels": None}, {"Labels": {}}):
+            with self.subTest(config=config):
+                mysql_image = [{"Id": digest("2"), "Os": "linux", "Architecture": "amd64", "Config": config}]
+                row = release["image_evidence_row"]("hfl-db", "mysql@" + digest("1"), digest("2"), mysql_image)
+                self.assertEqual(row.split("\t"), ["hfl-db", *self.evidence["hfl-db"]])
+                backend_image = [{**mysql_image[0], "Id": digest("3")}]
+                with self.assertRaisesRegex(release["ReleaseError"], "missing or invalid build revision label"):
+                    release["image_evidence_row"]("hfl-php", f"hfl-php:{BACKEND}", digest("3"), backend_image)
+
+    def test_inspect_json_checks_image_identity_and_records_only_the_revision_label(self):
+        release = runpy.run_path(str(ROOT / "scripts/hfl-release-manifest.py"))
+        image = [{"Id": digest("3"), "Os": "linux", "Architecture": "amd64", "Config": {
+            "Labels": {"org.opencontainers.image.revision": BACKEND, "unrelated": "synthetic-private-value"},
+        }}]
+        with self.assertRaisesRegex(release["ReleaseError"], "tested container and local image differ"):
+            release["image_evidence_row"]("hfl-php", f"hfl-php:{BACKEND}", digest("4"), image)
+        row = release["image_evidence_row"]("hfl-php", f"hfl-php:{BACKEND}", digest("3"), image)
+        self.assertEqual(row.split("\t"), ["hfl-php", *self.evidence["hfl-php"]])
 
     def test_does_not_copy_environment_or_echo_rejected_metadata(self):
         marker = "synthetic-private-value"

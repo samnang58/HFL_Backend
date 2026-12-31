@@ -398,12 +398,16 @@ jobs:
             cid="$("${compose[@]}" ps -q "$service")"
             container_info="$(docker inspect --type container -f '{{.Config.Image}} {{.Image}}' "$cid")"
             read -r reference running_id <<< "$container_info"
-            image_info="$(docker image inspect -f '{{.Id}}{{"\t"}}{{.Os}}/{{.Architecture}}{{"\t"}}{{with .Config.Labels}}{{index . "org.opencontainers.image.revision"}}{{end}}' "$reference")"
-            IFS=$'\t' read -r local_id platform image_revision <<< "$image_info"
-            if [[ "$service" == hfl-db ]]; then
-              image_revision=-
-            fi
-            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$service" "$reference" "$running_id" "$local_id" "$platform" "$image_revision"
+            docker image inspect "$reference" | python3 -c '
+          import json, runpy, sys
+          release = runpy.run_path("scripts/hfl-release-manifest.py")
+          try:
+              print(release["image_evidence_row"](*sys.argv[1:], json.load(sys.stdin)))
+          except release["ReleaseError"] as error:
+              raise SystemExit(f"Release manifest: {error}") from None
+          except ValueError:
+              raise SystemExit("Release manifest: invalid Docker image metadata") from None
+          ' "$service" "$reference" "$running_id"
           done < <("${compose[@]}" config --services) > "$ci_dir/image-evidence.tsv"
           manifest_args=(
             --manifest "$ci_dir/release-manifest.json"

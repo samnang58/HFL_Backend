@@ -40,6 +40,26 @@ def load_json(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
 
 
+def image_evidence_row(service, reference, running_image_id, inspection):
+    require(service in PROFILES, "unexpected evidence service")
+    require(isinstance(inspection, list) and len(inspection) == 1 and isinstance(inspection[0], dict),
+            "expected one inspected image")
+    image = inspection[0]
+    image_id = image.get("Id")
+    require(isinstance(image_id, str) and re.fullmatch(DIGEST, image_id) and image_id == running_image_id,
+            f"tested container and local image differ for {service}")
+    platform = f'{image.get("Os")}/{image.get("Architecture")}'
+    require(re.fullmatch(r"linux/[a-z0-9]+", platform), f"invalid platform for {service}")
+    revision = "-"
+    if service != "hfl-db":
+        config = image.get("Config")
+        labels = config.get("Labels") if isinstance(config, dict) else None
+        revision = labels.get("org.opencontainers.image.revision") if isinstance(labels, dict) else None
+        require(isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision),
+                f"missing or invalid build revision label for {service}")
+    return "\t".join((service, reference, running_image_id, image_id, platform, revision))
+
+
 def read_evidence(path):
     """Read service, container reference and ID, local image ID, platform, and build revision."""
     evidence = {}
