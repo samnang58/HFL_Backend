@@ -314,7 +314,8 @@ class ReleaseHandoffTest(unittest.TestCase):
         def add_referrer(index, add_blob, change=None):
             subject = index["manifests"][0]
             config = b"{}" if change != "runnable" else self.images["hfl-db"]
-            evidence = b'{"synthetic":"attestation"}'
+            checksum = digest(b"untrusted") if change == "evidence" else subject["digest"]
+            evidence = json.dumps({"subject": [{"digest": {"sha256": checksum.split(":")[1]}}]}).encode()
             add_blob(config)
             add_blob(evidence)
             record = json.dumps({
@@ -333,12 +334,39 @@ class ReleaseHandoffTest(unittest.TestCase):
             ("tagged", "not a non-runnable attestation"),
             ("untrusted", "not a non-runnable attestation"),
             ("runnable", "must have an empty non-image configuration"),
+            ("evidence", "evidence does not name the tested subject"),
         ):
             with self.subTest(change=change):
                 self.write_archive(oci=True, oci_index=lambda index, add_blob: add_referrer(index, add_blob, change))
                 self.assert_rejected("seal", error)
         self.write_archive(oci=True, oci_index=add_referrer)
         self.seal()
+
+    def test_legacy_oci_referrer_rejects_a_runnable_configuration(self):
+        self.write_manifest(containerd=True)
+        media_type = "application/vnd.oci.image.manifest.v1+json"
+
+        def add_legacy(index, add_blob):
+            subject = index["manifests"][0]["digest"]
+            evidence = json.dumps({"subject": [{"digest": {"sha256": subject.split(":")[1]}}]}).encode()
+            config = json.dumps({
+                "architecture": "amd64", "os": "linux", "config": {"Entrypoint": ["/payload"]},
+                "rootfs": {"type": "layers", "diff_ids": [digest(evidence)]},
+            }).encode()
+            add_blob(config)
+            add_blob(evidence)
+            record = json.dumps({
+                "schemaVersion": 2, "mediaType": media_type,
+                "config": descriptor(config, "application/vnd.oci.image.config.v1+json"),
+                "layers": [descriptor(evidence, "application/vnd.in-toto+json")],
+            }).encode()
+            add_blob(record)
+            index["manifests"].append({
+                **descriptor(record, media_type), "annotations": {"io.containerd.manifest.subject": subject},
+            })
+
+        self.write_archive(oci=True, oci_index=add_legacy)
+        self.assert_rejected("seal", "legacy OCI attestation configuration is not non-runnable")
 
     def test_modified_payload_and_resealed_receipt_are_rejected(self):
         checksum = self.seal()

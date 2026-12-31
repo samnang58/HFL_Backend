@@ -138,27 +138,43 @@ def verify_oci_index(archive, members, images, layer_hashes, platform):
         return path
 
     def verify_attestation(descriptor, record, subject, names):
+        artifact_type = record.get("artifactType")
         require(isinstance(subject, str) and subject in tested_manifests and not names
                 and descriptor.get("platform") is None
                 and descriptor.get("mediaType") == record.get("mediaType") == "application/vnd.oci.image.manifest.v1+json"
-                and record.get("artifactType") == OCI_ATTESTATION
-                and descriptor.get("artifactType", OCI_ATTESTATION) == OCI_ATTESTATION,
+                and artifact_type in (None, OCI_ATTESTATION)
+                and descriptor.get("artifactType", artifact_type) == artifact_type,
                 "OCI referrer is not a non-runnable attestation for a tested manifest")
         target = record.get("subject")
-        require(isinstance(target, dict) and target.get("digest") == subject,
-                "OCI attestation subject differs from the tested manifest")
-        blob(target)
-        config = record.get("config")
-        require(isinstance(config, dict) and config.get("mediaType") == "application/vnd.oci.empty.v1+json"
-                and config.get("digest") == "sha256:" + hashlib.sha256(b"{}").hexdigest(),
-                "OCI attestation must have an empty non-image configuration")
-        blob(config)
+        if target is not None or artifact_type == OCI_ATTESTATION:
+            require(isinstance(target, dict) and target.get("digest") == subject,
+                    "OCI attestation subject differs from the tested manifest")
+            blob(target)
         layers = record.get("layers")
         require(isinstance(layers, list) and layers, "OCI attestation has no evidence blobs")
         for layer in layers:
             require(isinstance(layer, dict) and layer.get("mediaType") == "application/vnd.in-toto+json",
                     "OCI attestation contains an unsupported blob type")
-            blob(layer)
+            statement = archive_json(archive, members, blob(layer))
+            subjects = statement.get("subject") if isinstance(statement, dict) else None
+            require(isinstance(subjects, list) and any(
+                isinstance(item, dict) and isinstance(item.get("digest"), dict)
+                and item["digest"].get("sha256") == subject.removeprefix("sha256:")
+                for item in subjects
+            ), "OCI attestation evidence does not name the tested subject")
+        config = record.get("config")
+        config_path = blob(config)
+        if artifact_type == OCI_ATTESTATION:
+            require(config.get("mediaType") == "application/vnd.oci.empty.v1+json"
+                    and config.get("digest") == "sha256:" + hashlib.sha256(b"{}").hexdigest(),
+                    "OCI attestation must have an empty non-image configuration")
+        else:
+            # Legacy BuildKit wraps in-toto statements in an unknown/unknown image config.
+            expected = {"architecture": "unknown", "os": "unknown", "config": {},
+                        "rootfs": {"type": "layers", "diff_ids": [layer["digest"] for layer in layers]}}
+            require(config.get("mediaType") == "application/vnd.oci.image.config.v1+json"
+                    and archive_json(archive, members, config_path) == expected,
+                    "legacy OCI attestation configuration is not non-runnable")
         attestations.add(descriptor["digest"])
 
     def visit(descriptors, depth=0, names=()):

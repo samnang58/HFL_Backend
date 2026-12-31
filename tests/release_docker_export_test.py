@@ -42,8 +42,10 @@ class ReleaseDockerExportTest(unittest.TestCase):
                 reference = f"hfl-export-test-{uuid4().hex}:{component}"
                 references.append(reference)
                 (context / "payload").write_text(component)
-                provenance = containerd and component == "synthetic-db"
-                build_options = ["--provenance=mode=min"] if provenance else []
+                provenance = containerd and component in ("hfl-frontend", "synthetic-db")
+                artifact_format = "true" if component == "hfl-frontend" else "false"
+                build_options = ["--provenance=mode=min", "--output",
+                                 f"type=image,oci-artifact={artifact_format}"] if provenance else []
                 subprocess.run(
                     [*docker, "build", "--quiet", "--network", "none", "--platform", platform, "--tag", reference,
                      "--label", f"org.opencontainers.image.revision={revision}", *build_options, str(context)],
@@ -51,7 +53,7 @@ class ReleaseDockerExportTest(unittest.TestCase):
                 )
                 if provenance:
                     # Re-import the full synthetic index so Docker stores its provenance as a referrer.
-                    original = workspace / "with-provenance.tar"
+                    original = workspace / f"{component}-with-provenance.tar"
                     subprocess.run([*docker, "image", "save", "--output", str(original), reference], check=True)
                     subprocess.run([*docker, "image", "rm", reference], stdout=subprocess.DEVNULL, check=True)
                     subprocess.run([*docker, "image", "load", "--input", str(original)],
@@ -86,8 +88,8 @@ class ReleaseDockerExportTest(unittest.TestCase):
                     self.assertEqual(index["schemaVersion"], 2)
                     count = len(index["manifests"])
                     if containerd:
-                        self.assertTrue(any("io.containerd.manifest.subject" in item.get("annotations", {})
-                                            for item in index["manifests"]))
+                        self.assertEqual(sum("io.containerd.manifest.subject" in item.get("annotations", {})
+                                             for item in index["manifests"]), 2)
                     print(f"Docker export has {count} OCI references for {len(services)} tested images")
             handoff["check_images"](archive, {"services": services, "platform": platform})
 
