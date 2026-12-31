@@ -317,9 +317,10 @@ def read_private_environment(path, required):
     require(found == required, "environment file is missing required entries")
 
 
-def check_target(path, manifest):
+def check_target(path, manifest, expected_sha256=None):
     regular_file(path)
-    plan = load_json(path)
+    plan = (load_json(path) if expected_sha256 is None
+            else trusted_json(path, expected_sha256, "target plan"))
     require(isinstance(plan, dict) and plan.keys() == {"platform", "compose_environment"},
             "invalid target plan")
     require(plan["platform"] == manifest["platform"], "target platform differs from the tested platform")
@@ -348,6 +349,7 @@ def check_target(path, manifest):
         info = regular_file(tls / name)
         if name == "server.key":
             require(not info.st_mode & 0o077, "MySQL TLS key must be owner-only")
+    return env["HFL_APP_URL"]
 
 
 def check_backup(bundle, report, record, age_hours, now):
@@ -387,6 +389,24 @@ def check_backup(bundle, report, record, age_hours, now):
     require(verified, "backup requires a successful isolated restore report with a schema match")
     restored = datetime.strptime(verified[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     require(completed <= restored <= now, "restore report time falls outside the backup window")
+    return completed
+
+
+def bundle_receipt(bundle, sealed):
+    require(stat.S_ISDIR(bundle.lstat().st_mode), "handoff must be a local directory")
+    allowed = set(FILES) | ({RECEIPT} if sealed else set())
+    require({item.name for item in bundle.iterdir()} == allowed, "handoff contains missing or unexpected files")
+    return {"schema_version": 1, "files": {name: file_digest(bundle / name) for name in FILES}}
+
+
+def verify_bundle(bundle, receipt_sha256, backend, frontend):
+    require(stat.S_ISDIR(bundle.lstat().st_mode), "handoff must be a local directory")
+    expected = trusted_json(bundle / RECEIPT, receipt_sha256, "handoff receipt")
+    require(canonical_json(bundle_receipt(bundle, sealed=True)) == canonical_json(expected),
+            "handoff file checksums differ")
+    manifest = read_bundle_manifest(bundle, backend, frontend)
+    check_images(bundle / "images.tar", manifest)
+    return manifest
 
 
 def main():
@@ -408,22 +428,15 @@ def main():
     args = parser.parse_args()
     try:
         receipt_path = args.bundle / RECEIPT
-        require(stat.S_ISDIR(args.bundle.lstat().st_mode), "handoff must be a local directory")
-        if args.mode == "dry-run":
-            expected = trusted_json(receipt_path, args.handoff_sha256, "handoff receipt")
-        allowed = set(FILES) | ({RECEIPT} if args.mode == "dry-run" else set())
-        require({item.name for item in args.bundle.iterdir()} == allowed,
-                "handoff contains missing or unexpected files")
-        receipt = {"schema_version": 1, "files": {name: file_digest(args.bundle / name) for name in FILES}}
-        if args.mode == "dry-run":
-            require(canonical_json(receipt) == canonical_json(expected), "handoff file checksums differ")
-        manifest = read_bundle_manifest(args.bundle, args.backend_revision, args.frontend_revision)
-        check_images(args.bundle / "images.tar", manifest)
         if args.mode == "seal":
+            receipt = bundle_receipt(args.bundle, sealed=False)
+            manifest = read_bundle_manifest(args.bundle, args.backend_revision, args.frontend_revision)
+            check_images(args.bundle / "images.tar", manifest)
             with receipt_path.open("x", encoding="utf-8", newline="\n") as output:
                 output.write(canonical_json(receipt))
             print(file_digest(receipt_path))
         else:
+            manifest = verify_bundle(args.bundle, args.handoff_sha256, args.backend_revision, args.frontend_revision)
             require(args.max_backup_age_hours > 0, "maximum backup age must be positive")
             check_target(args.target, manifest)
             backup_record = trusted_json(args.backup_record, args.backup_record_sha256, "backup record")
