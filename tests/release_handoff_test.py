@@ -315,7 +315,10 @@ class ReleaseHandoffTest(unittest.TestCase):
             subject = index["manifests"][0]
             config = b"{}" if change != "runnable" else self.images["hfl-db"]
             checksum = digest(b"untrusted") if change == "evidence" else subject["digest"]
-            evidence = json.dumps({"subject": [{"digest": {"sha256": checksum.split(":")[1]}}]}).encode()
+            statement = {"subject": [{"digest": {"sha256": checksum.split(":")[1]}}]}
+            if change == "large":
+                statement["predicate"] = {"sbom": "x" * (10 * 1024 * 1024)}
+            evidence = json.dumps(statement).encode()
             add_blob(config)
             add_blob(evidence)
             record = json.dumps({
@@ -339,7 +342,7 @@ class ReleaseHandoffTest(unittest.TestCase):
             with self.subTest(change=change):
                 self.write_archive(oci=True, oci_index=lambda index, add_blob: add_referrer(index, add_blob, change))
                 self.assert_rejected("seal", error)
-        self.write_archive(oci=True, oci_index=add_referrer)
+        self.write_archive(oci=True, oci_index=lambda index, add_blob: add_referrer(index, add_blob, "large"))
         self.seal()
 
     def test_legacy_oci_referrer_rejects_a_runnable_configuration(self):

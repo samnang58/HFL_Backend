@@ -33,6 +33,7 @@ SHA256 = r"[0-9a-f]{64}"
 UTC_TIME = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
 OCI_SUBJECT = "io.containerd.manifest.subject"
 OCI_ATTESTATION = "application/vnd.docker.attestation.manifest.v1+json"
+OCI_STATEMENT_LIMIT = 128 * 1024 * 1024
 
 
 def sha256(stream):
@@ -96,10 +97,10 @@ def archive_hash(archive, members, name, *, layer=False):
         return sha256(stream)
 
 
-def archive_json(archive, members, name):
+def archive_json(archive, members, name, *, limit=10 * 1024 * 1024, kind="image archive metadata"):
     member = members.get(name)
-    require(member is not None and member.isfile() and member.size <= 10 * 1024 * 1024,
-            "invalid image archive metadata")
+    require(member is not None and member.isfile(), f"missing {kind}")
+    require(member.size <= limit, f"{kind} exceeds its size limit ({member.size} bytes)")
     with archive.extractfile(member) as stream:
         return parse_json(stream.read())
 
@@ -155,7 +156,9 @@ def verify_oci_index(archive, members, images, layer_hashes, platform):
         for layer in layers:
             require(isinstance(layer, dict) and layer.get("mediaType") == "application/vnd.in-toto+json",
                     "OCI attestation contains an unsupported blob type")
-            statement = archive_json(archive, members, blob(layer))
+            # Complete SBOMs are much larger than OCI indexes, manifests, and configs.
+            statement = archive_json(archive, members, blob(layer),
+                                     limit=OCI_STATEMENT_LIMIT, kind="OCI attestation statement")
             subjects = statement.get("subject") if isinstance(statement, dict) else None
             require(isinstance(subjects, list) and any(
                 isinstance(item, dict) and isinstance(item.get("digest"), dict)
