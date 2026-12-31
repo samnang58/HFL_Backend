@@ -127,11 +127,17 @@ def runtime_checks(project, profiles):
     for service, args in WORKERS.items():
         if service not in checks:
             continue
-        processes = command(*DOCKER, "top", containers[service][0], "-eo", "args") if checks[service] else None
+        # Docker needs the PID column to filter the host process list.
+        processes = (
+            command(*DOCKER, "top", containers[service][0], "-ww", "-eo", "pid,stat,args")
+            if checks[service] else None
+        )
         process_prefix = ("php", "artisan", *args)
+        process_rows = (line.split() for line in (processes or "").splitlines())
         checks[service.removeprefix("hfl-") + "-process"] = any(
-            tuple(line.split()[:len(process_prefix)]) == process_prefix
-            for line in (processes or "").splitlines()
+            len(row) >= 3 and row[0].isdigit() and row[1][0] not in "TtZXx"
+            and tuple(row[2:2 + len(process_prefix)]) == process_prefix
+            for row in process_rows
         )
     if "hfl-scheduler" in checks:
         checks["scheduler-heartbeat"] = run_in("hfl-scheduler", "php", "-r", HEARTBEAT)

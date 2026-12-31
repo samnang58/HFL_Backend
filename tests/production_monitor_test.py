@@ -37,8 +37,8 @@ class MonitorTest(unittest.TestCase):
             "sch\thfl-scheduler\trunning\tUp\n"
         )
         shell = MagicMock(side_effect=[rows, "", None,
-                                       "COMMAND\nphp artisan queue:work database --queue=telegram-notifications\n",
-                                       "COMMAND\nsh -ec php artisan china:work\n", None])
+                                       "PID STAT COMMAND\n101 S php artisan queue:work database --queue=telegram-notifications\n",
+                                       "PID STAT COMMAND\n102 S sh -ec php artisan china:work\n", None])
         with patch.dict(monitor, {"command": shell}):
             checks = monitor["runtime_checks"]("synthetic", tuple(monitor["PROFILES"]))
         self.assertEqual({name for name, healthy in checks.items() if not healthy},
@@ -50,6 +50,40 @@ class MonitorTest(unittest.TestCase):
         self.assertIn('"follow_location" => 0', calls[1][-1])
         self.assertIn("--database-only", calls[2])
         self.assertIn("filemtime", calls[-1][-1])
+
+    def test_worker_process_checks_require_live_artisan_processes(self):
+        profiles = ("telegram-worker", "china-waybills")
+        commands = (
+            "php artisan queue:work database --queue=telegram-notifications --sleep=3",
+            "php artisan china:work",
+        )
+        for container_state, process_state, expected in (
+            ("running", "Ss", True),
+            ("running", "T", False),
+            ("running", "Z", False),
+            ("running", None, False),
+            ("exited", None, False),
+        ):
+            with self.subTest(container_state=container_state, process_state=process_state):
+                listings = [
+                    "PID STAT COMMAND\n100 Ss /sbin/docker-init -- php artisan\n"
+                    + (f"101 {process_state} {worker}\n" if process_state else "")
+                    for worker in commands
+                ]
+                shell = MagicMock(side_effect=[
+                    f"w1\thfl-telegram-worker\t{container_state}\tSynthetic\n"
+                    f"w2\thfl-waybill-worker\t{container_state}\tSynthetic\n",
+                    *listings,
+                ])
+                with patch.dict(monitor, {"command": shell}):
+                    checks = monitor["runtime_checks"]("synthetic", profiles)
+                self.assertEqual(checks["telegram-worker-process"], expected)
+                self.assertEqual(checks["waybill-worker-process"], expected)
+                top_calls = [call.args[len(monitor["DOCKER"]):] for call in shell.call_args_list[1:]]
+                expected_calls = [
+                    ("top", container, "-ww", "-eo", "pid,stat,args") for container in ("w1", "w2")
+                ] if container_state == "running" else []
+                self.assertEqual(top_calls, expected_calls)
 
     def test_runtime_checks_detect_missing_base_services_and_allow_disabled_profiles(self):
         shell = MagicMock(return_value="")
