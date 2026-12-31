@@ -1,0 +1,17 @@
+[Unit]
+Description=Check HFL production runtime and backup health
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/hfl-monitor/monitor.env
+StateDirectory=hfl-monitor
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+TimeoutStartSec=3min
+ExecStart=/usr/bin/python3 /usr/local/lib/hfl-monitor/hfl-monitor.py
+StandardOutput=journal
+StandardError=journal

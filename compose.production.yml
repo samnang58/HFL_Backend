@@ -11,7 +11,7 @@ x-app-runtime: &app-runtime
   pull_policy: never
   restart: unless-stopped
   env_file: '${HFL_APP_ENV_FILE:?Set private Laravel env file}'
-  environment:
+  environment: &app-environment
     APP_ENV: production
     APP_DEBUG: 'false'
     APP_URL: '${HFL_APP_URL:?Set final HTTPS application URL}'
@@ -118,6 +118,9 @@ services:
   hfl-scheduler:
     <<: *app-runtime
     profiles: [scheduler]
+    environment:
+      <<: *app-environment
+      HFL_MONITOR_SCHEDULER_HEARTBEAT: '${HFL_MONITOR_SCHEDULER_HEARTBEAT:-false}'
     user: www-data
     init: true
     networks: [data]
@@ -125,7 +128,11 @@ services:
     command:
       - sh
       - -ec
-      - php artisan hfl:queue-preflight && php artisan hfl:readiness && exec php artisan schedule:work
+      - |
+        if [ "$${HFL_MONITOR_SCHEDULER_HEARTBEAT}" = true ]; then
+          rm -f /tmp/hfl-scheduler-heartbeat
+        fi
+        php artisan hfl:queue-preflight && php artisan hfl:readiness && exec php artisan schedule:work
   hfl-backend:
     image: '${HFL_GATEWAY_IMAGE:?Set reviewed API gateway image tag}'
     pull_policy: never

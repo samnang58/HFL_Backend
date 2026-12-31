@@ -2,6 +2,14 @@
 
 use Illuminate\Support\Facades\Schedule;
 
+if (config('hfl_monitor.scheduler_heartbeat')) {
+    Schedule::call(static function (): void {
+        if (!touch('/tmp/hfl-scheduler-heartbeat')) {
+            throw new RuntimeException('Could not write scheduler heartbeat');
+        }
+    })->name('HFL scheduler heartbeat')->everyMinute()->evenInMaintenanceMode();
+}
+
 // china:sync is scheduled in bootstrap/app.php
 
 // HFL ERPNext staged-to-operational pipeline (single scheduled job).
