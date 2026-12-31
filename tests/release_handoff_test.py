@@ -153,7 +153,7 @@ class ReleaseHandoffTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def write_archive(self, *, swap=None, tamper_layer=False, unsafe=False, oci=False, oci_swap=False,
-                      tamper_config=False):
+                      tamper_config=False, oci_index=None):
         with tarfile.open(self.bundle / "images.tar", "w") as archive:
             def add(name, data):
                 member = tarfile.TarInfo(name)
@@ -201,7 +201,10 @@ class ReleaseHandoffTest(unittest.TestCase):
             add("manifest.json", json.dumps(entries).encode())
             if oci:
                 add("oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
-                add("index.json", json.dumps({"schemaVersion": 2, "manifests": oci_images}).encode())
+                index = {"schemaVersion": 2, "manifests": oci_images}
+                if oci_index:
+                    oci_index(index, add_blob)
+                add("index.json", json.dumps(index).encode())
             if unsafe:
                 add("../outside", b"synthetic unsafe member")
 
@@ -254,6 +257,88 @@ class ReleaseHandoffTest(unittest.TestCase):
         self.assert_rejected("seal", "archived image layer differs from the tested layer")
         self.write_archive()
         self.assert_rejected("seal", "archive is missing the tested OCI platform manifests")
+
+    def test_oci_index_diagnostics_report_schema_shape_without_echoing_input(self):
+        self.write_archive(oci=True, oci_index=lambda index, _: index.pop("schemaVersion"))
+        self.assert_rejected("seal", "OCI index schemaVersion must be 2 (found missing)")
+        self.write_archive(oci=True, oci_index=lambda index, _: index.update(schemaVersion="synthetic-private-value"))
+        self.assert_rejected("seal", "OCI index schemaVersion must be 2 (found unsupported)")
+        self.write_archive(oci=True, oci_index=lambda index, _: index.update(manifests=[]))
+        self.assert_rejected("seal", "OCI index at depth 0 has no descriptor list or an empty one")
+        self.write_archive(oci=True, oci_index=lambda index, _: index["manifests"].extend([index["manifests"][0]] * 256))
+        self.assert_rejected("seal", "OCI index exceeds the total descriptor limit")
+
+    def test_duplicate_and_nested_oci_references_to_tested_images_are_verified(self):
+        self.write_manifest(containerd=True)
+
+        def add_known_references(index, add_blob):
+            leaf = {key: value for key, value in index["manifests"][0].items() if key != "annotations"}
+            nested = json.dumps({"schemaVersion": 2, "manifests": [leaf]}).encode()
+            add_blob(nested)
+            index["manifests"] += [leaf, descriptor(nested, "application/vnd.oci.image.index.v1+json")]
+
+        self.write_archive(oci=True, oci_index=add_known_references)
+        self.seal()
+
+    def test_oci_index_rejects_excessive_nesting_even_for_a_tested_manifest(self):
+        def nest(index, add_blob):
+            current = index["manifests"][0]
+            for _ in range(5):
+                nested = json.dumps({"schemaVersion": 2, "manifests": [current]}).encode()
+                add_blob(nested)
+                current = descriptor(nested, "application/vnd.oci.image.index.v1+json")
+            index["manifests"][0] = current
+
+        self.write_archive(oci=True, oci_index=nest)
+        self.assert_rejected("seal", "OCI index depth 5 exceeds the supported depth of 4")
+
+    def test_duplicate_oci_references_cannot_change_tag_or_platform(self):
+        self.write_manifest(containerd=True)
+
+        def duplicate(index, _, change):
+            index["manifests"].append({**index["manifests"][0], **change})
+
+        for change, error in (
+            ({"annotations": {"io.containerd.image.name": "untrusted:latest"}}, "OCI tag differs"),
+            ({"platform": {"os": "linux", "architecture": "arm64"}}, "differs from the tested platform"),
+        ):
+            with self.subTest(change=change):
+                self.write_archive(oci=True, oci_index=lambda index, add_blob: duplicate(index, add_blob, change))
+                self.assert_rejected("seal", error)
+
+    def test_oci_referrer_must_be_non_runnable_and_match_a_tested_subject(self):
+        self.write_manifest(containerd=True)
+        media_type = "application/vnd.oci.image.manifest.v1+json"
+        artifact_type = "application/vnd.docker.attestation.manifest.v1+json"
+
+        def add_referrer(index, add_blob, change=None):
+            subject = index["manifests"][0]
+            config = b"{}" if change != "runnable" else self.images["hfl-db"]
+            evidence = b'{"synthetic":"attestation"}'
+            add_blob(config)
+            add_blob(evidence)
+            record = json.dumps({
+                "schemaVersion": 2, "mediaType": media_type, "artifactType": artifact_type,
+                "subject": subject, "config": descriptor(config, "application/vnd.oci.empty.v1+json"),
+                "layers": [descriptor(evidence, "application/vnd.in-toto+json")],
+            }).encode()
+            add_blob(record)
+            annotations = {"io.containerd.manifest.subject":
+                           digest(b"untrusted") if change == "untrusted" else subject["digest"]}
+            if change == "tagged":
+                annotations["org.opencontainers.image.ref.name"] = "untrusted:latest"
+            index["manifests"].append({**descriptor(record, media_type), "annotations": annotations})
+
+        for change, error in (
+            ("tagged", "not a non-runnable attestation"),
+            ("untrusted", "not a non-runnable attestation"),
+            ("runnable", "must have an empty non-image configuration"),
+        ):
+            with self.subTest(change=change):
+                self.write_archive(oci=True, oci_index=lambda index, add_blob: add_referrer(index, add_blob, change))
+                self.assert_rejected("seal", error)
+        self.write_archive(oci=True, oci_index=add_referrer)
+        self.seal()
 
     def test_modified_payload_and_resealed_receipt_are_rejected(self):
         checksum = self.seal()

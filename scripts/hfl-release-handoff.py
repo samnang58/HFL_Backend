@@ -31,6 +31,8 @@ CONFIG_KEYS = {
 BACKUP_FILES = ("snapshot.sql.gz.age", "artifact.sha256", "schema.sha256")
 SHA256 = r"[0-9a-f]{64}"
 UTC_TIME = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+OCI_SUBJECT = "io.containerd.manifest.subject"
+OCI_ATTESTATION = "application/vnd.docker.attestation.manifest.v1+json"
 
 
 def sha256(stream):
@@ -108,7 +110,7 @@ def layer_digest(archive, members, cache, name):
     return cache[name]
 
 
-def verify_oci_index(archive, members, images, layer_hashes):
+def verify_oci_index(archive, members, images, layer_hashes, platform):
     if "index.json" not in members and "oci-layout" not in members:
         require(all(platform_digest is None for _, _, platform_digest in images.values()),
                 "archive is missing the tested OCI platform manifests")
@@ -116,7 +118,10 @@ def verify_oci_index(archive, members, images, layer_hashes):
     require(archive_json(archive, members, "oci-layout") == {"imageLayoutVersion": "1.0.0"},
             "invalid OCI image layout")
     seen = set()
+    attestations = set()
     raw_hashes = {}
+    remaining_descriptors = 256
+    tested_manifests = {digest for _, _, digest in images.values() if digest is not None}
 
     def blob(descriptor):
         require(isinstance(descriptor, dict) and not descriptor.get("urls"), "invalid OCI image descriptor")
@@ -132,25 +137,63 @@ def verify_oci_index(archive, members, images, layer_hashes):
         require(raw_hashes[path] == digest, "OCI blob checksum differs")
         return path
 
+    def verify_attestation(descriptor, record, subject, names):
+        require(isinstance(subject, str) and subject in tested_manifests and not names
+                and descriptor.get("platform") is None
+                and descriptor.get("mediaType") == record.get("mediaType") == "application/vnd.oci.image.manifest.v1+json"
+                and record.get("artifactType") == OCI_ATTESTATION
+                and descriptor.get("artifactType", OCI_ATTESTATION) == OCI_ATTESTATION,
+                "OCI referrer is not a non-runnable attestation for a tested manifest")
+        target = record.get("subject")
+        require(isinstance(target, dict) and target.get("digest") == subject,
+                "OCI attestation subject differs from the tested manifest")
+        blob(target)
+        config = record.get("config")
+        require(isinstance(config, dict) and config.get("mediaType") == "application/vnd.oci.empty.v1+json"
+                and config.get("digest") == "sha256:" + hashlib.sha256(b"{}").hexdigest(),
+                "OCI attestation must have an empty non-image configuration")
+        blob(config)
+        layers = record.get("layers")
+        require(isinstance(layers, list) and layers, "OCI attestation has no evidence blobs")
+        for layer in layers:
+            require(isinstance(layer, dict) and layer.get("mediaType") == "application/vnd.in-toto+json",
+                    "OCI attestation contains an unsupported blob type")
+            blob(layer)
+        attestations.add(descriptor["digest"])
+
     def visit(descriptors, depth=0, names=()):
-        require(isinstance(descriptors, list) and 0 < len(descriptors) <= len(images) and depth <= 4,
-                "invalid OCI image index")
+        nonlocal remaining_descriptors
+        require(depth <= 4, f"OCI index depth {depth} exceeds the supported depth of 4")
+        require(isinstance(descriptors, list) and descriptors,
+                f"OCI index at depth {depth} has no descriptor list or an empty one")
+        # A Docker export can refer to the same manifest by name and by ID.
+        # Bound the entire traversal and still verify every reference's identity and tags.
+        remaining_descriptors -= len(descriptors)
+        require(remaining_descriptors >= 0, "OCI index exceeds the total descriptor limit of 256")
         for descriptor in descriptors:
             path = blob(descriptor)
+            advertised_platform = descriptor.get("platform")
+            require(advertised_platform is None or (isinstance(advertised_platform, dict)
+                    and f'{advertised_platform.get("os")}/{advertised_platform.get("architecture")}' == platform),
+                    f"OCI descriptor at depth {depth} differs from the tested platform")
             annotations = descriptor.get("annotations", {})
             require(isinstance(annotations, dict), "invalid OCI descriptor annotations")
             refs = names + tuple(annotations[key] for key in (
                 "io.containerd.image.name", "org.opencontainers.image.ref.name",
             ) if key in annotations)
             record = archive_json(archive, members, path)
-            require(isinstance(record, dict) and record.get("schemaVersion") == 2,
+            require(isinstance(record, dict) and type(record.get("schemaVersion")) is int
+                    and record["schemaVersion"] == 2,
                     "invalid OCI image manifest")
+            if OCI_SUBJECT in annotations:
+                verify_attestation(descriptor, record, annotations[OCI_SUBJECT], refs)
+                continue
             if "manifests" in record:
                 visit(record["manifests"], depth + 1, refs)
                 continue
             config = blob(record.get("config"))
             image_id = "sha256:" + config.rsplit("/", 1)[1]
-            require(image_id in images, "OCI index points to an untested image")
+            require(image_id in images, f"OCI index points to an untested image at depth {depth}")
             tag, diff_ids, platform_digest = images[image_id]
             require(platform_digest is None or descriptor["digest"] == platform_digest,
                     "OCI platform manifest differs from the tested manifest")
@@ -163,9 +206,17 @@ def verify_oci_index(archive, members, images, layer_hashes):
             seen.add(image_id)
 
     index = archive_json(archive, members, "index.json")
-    require(isinstance(index, dict) and index.get("schemaVersion") == 2, "invalid OCI image index")
+    require(isinstance(index, dict), "OCI index root must be an object")
+    version = index.get("schemaVersion")
+    version_summary = "missing" if "schemaVersion" not in index else "unsupported"
+    if type(version) is int and 0 <= version <= 99:
+        version_summary = str(version)
+    require(type(version) is int and version == 2, f"OCI index schemaVersion must be 2 (found {version_summary})")
     visit(index.get("manifests"))
     require(seen == images.keys(), "OCI index is missing tested images")
+    if len(index["manifests"]) > len(images):
+        print(f"Verified {len(index['manifests'])} OCI index references for {len(seen)} tested images "
+              f"and {len(attestations)} non-runnable attestations.", file=sys.stderr)
 
 
 def check_images(path, manifest):
@@ -215,6 +266,9 @@ def check_images(path, manifest):
 
             # Docker's image ID commits to the ordered uncompressed layer digests.
             config = archive_json(archive, members, config_name)
+            require(isinstance(config, dict)
+                    and f'{config.get("os")}/{config.get("architecture")}' == manifest["platform"],
+                    "archived image configuration differs from the tested platform")
             rootfs = config.get("rootfs") if isinstance(config, dict) else None
             diff_ids = rootfs.get("diff_ids") if isinstance(rootfs, dict) else None
             layers = entry.get("Layers")
@@ -225,7 +279,7 @@ def check_images(path, manifest):
                 require(layer_digest(archive, members, layer_hashes, name) == diff_id,
                         "archived image layer differs from the tested layer")
             images[config_digest] = (tag, diff_ids, platform_digest)
-        verify_oci_index(archive, members, images, layer_hashes)
+        verify_oci_index(archive, members, images, layer_hashes, manifest["platform"])
 
 
 def read_private_environment(path, required):
