@@ -25,6 +25,17 @@ jobs:
           systemd-analyze calendar '*:0/5'
           systemd-analyze timestamp '@1768417199.999999'
 
+  release-manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test release manifest validation with offline fixtures
+        run: PYTHONDONTWRITEBYTECODE=1 python3 tests/release_manifest_test.py -v
+
   isolated-runtime:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -35,8 +46,9 @@ jobs:
           persist-credentials: false
       - name: Build both production candidate images
         run: |
-          docker build -f Dockerfile.production --target php-runtime -t hfl-php:production-ci .
-          docker build -f Dockerfile.production --target api-gateway -t hfl-api:production-ci .
+          backend_revision="$(git rev-parse HEAD)"
+          docker build -f Dockerfile.production --target php-runtime --label "org.opencontainers.image.revision=$backend_revision" -t hfl-php:production-ci .
+          docker build -f Dockerfile.production --target api-gateway --label "org.opencontainers.image.revision=$backend_revision" -t hfl-api:production-ci .
       - name: Test private runtime without external services or live data
         shell: bash
         run: |
@@ -194,16 +206,24 @@ jobs:
           path: .compose-ci-frontend
           persist-credentials: false
       - name: Build reviewed frontend for Compose smoke test
-        run: docker build -t hfl-frontend:compose-ci .compose-ci-frontend
+        run: |
+          frontend_revision="$(git -C .compose-ci-frontend rev-parse HEAD)"
+          docker build --label "org.opencontainers.image.revision=$frontend_revision" -t hfl-frontend:compose-ci .compose-ci-frontend
       - name: Test actual production Compose with synthetic MySQL TLS
         shell: bash
         run: |
           set -euo pipefail
           umask 077
-          export HFL_MYSQL_IMAGE=mysql:8.4
-          export HFL_PHP_IMAGE=hfl-php:production-ci
-          export HFL_GATEWAY_IMAGE=hfl-api:production-ci
-          export HFL_FRONTEND_IMAGE=hfl-frontend:compose-ci
+          backend_revision="$(git rev-parse HEAD)"
+          frontend_revision="$(git -C .compose-ci-frontend rev-parse HEAD)"
+          HFL_MYSQL_IMAGE="$(docker image inspect mysql:8.4 --format '{{index .RepoDigests 0}}')"
+          export HFL_MYSQL_IMAGE
+          export HFL_PHP_IMAGE="hfl-php:$backend_revision"
+          export HFL_GATEWAY_IMAGE="hfl-api:$backend_revision"
+          export HFL_FRONTEND_IMAGE="hfl-frontend:$frontend_revision"
+          docker tag hfl-php:production-ci "$HFL_PHP_IMAGE"
+          docker tag hfl-api:production-ci "$HFL_GATEWAY_IMAGE"
+          docker tag hfl-frontend:compose-ci "$HFL_FRONTEND_IMAGE"
           export HFL_APP_URL=https://hfl-ci.invalid
           ci_dir="$(mktemp -d)"
           export HFL_MYSQL_TLS_DIR="$ci_dir/tls"
@@ -215,7 +235,6 @@ jobs:
             sudo rm -rf "$ci_dir"
           }
           trap cleanup EXIT
-          docker pull "$HFL_MYSQL_IMAGE"
           mkdir "$HFL_MYSQL_TLS_DIR"
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=HFL-Compose-CI-CA \
             -keyout "$ci_dir/ca.key" -out "$HFL_MYSQL_TLS_DIR/ca.crt" 2>/dev/null
@@ -365,3 +384,33 @@ jobs:
           }
           echo "Background CI: targeted jobs consumed, other queues untouched, no failed jobs, scheduler tick verified.\n";
           PHP
+
+          # Capture only image metadata from the tested stack. Keep all inputs runner-local.
+          "${compose[@]}" config --no-env-resolution --format json | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          json.dump({"services": {name: {
+              "image": service["image"], "pull_policy": service["pull_policy"],
+              "profiles": service.get("profiles", [])
+          } for name, service in services.items()}}, sys.stdout)
+          ' > "$ci_dir/compose-images.json"
+          while IFS= read -r service; do
+            cid="$("${compose[@]}" ps -q "$service")"
+            container_info="$(docker inspect --type container -f '{{.Config.Image}} {{.Image}}' "$cid")"
+            read -r reference running_id <<< "$container_info"
+            image_info="$(docker image inspect -f '{{.Id}}{{"\t"}}{{.Os}}/{{.Architecture}}{{"\t"}}{{with .Config.Labels}}{{index . "org.opencontainers.image.revision"}}{{end}}' "$reference")"
+            IFS=$'\t' read -r local_id platform image_revision <<< "$image_info"
+            if [[ "$service" == hfl-db ]]; then
+              image_revision=-
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$service" "$reference" "$running_id" "$local_id" "$platform" "$image_revision"
+          done < <("${compose[@]}" config --services) > "$ci_dir/image-evidence.tsv"
+          manifest_args=(
+            --manifest "$ci_dir/release-manifest.json"
+            --backend-revision "$backend_revision"
+            --frontend-revision "$frontend_revision"
+            --compose-config "$ci_dir/compose-images.json"
+            --evidence "$ci_dir/image-evidence.tsv"
+          )
+          python3 scripts/hfl-release-manifest.py create "${manifest_args[@]}"
+          python3 scripts/hfl-release-manifest.py verify "${manifest_args[@]}"
